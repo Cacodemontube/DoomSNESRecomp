@@ -1,0 +1,24 @@
+format_version = 1
+id = "doom.faces"
+version = "1.0.0"
+name = "Unused Status Bar Faces"
+author = "DoomSNESRecomp contributors"
+description = "Restore the unused expressions in the original SNES status bar."
+license = "PolyForm-Noncommercial-1.0.0"
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "doom-y"
+rom_sha256 = "d45e26eb10c323ecd480e5f2326b223e29264c3adde67f48f0d2791128e519e8"
+
+[[feature]]
+id = "status-faces"
+name = "Unused status bar faces"
+description = "Doomguy grins when he picks up a new weapon, winces when hit and looks shocked after losing more than 20 health at once. Hold fire for two seconds to see his rampage face. In XBAND, the host enables these expressions for both players. Each face follows its own marine."
+group = "Presentation"
+default_enabled = false
+
+[[plugin]]
+feature = "status-faces"
+id = "doom.faces.events"

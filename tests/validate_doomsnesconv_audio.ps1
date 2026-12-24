@@ -64,9 +64,9 @@ try {
         if($kind-eq'native-audio'){
             $project=Get-Content "$evidence/native-audio.sned" -Raw | ConvertFrom-Json
             if(![NativeAudioCheck]::At($apu,0x8fe9,[byte[]]$project.Audio.Music[0].Sequence)){throw 'Converted MIDI sequence was not uploaded to SPC RAM'}
-            [Reflection.Assembly]::LoadFrom("$root/build/DoomSNESconv.exe") | Out-Null
+            [Reflection.Assembly]::LoadFrom("$root/../DoomSNESTools/build/DoomSNESconv.exe") | Out-Null
             $rom=[IO.File]::ReadAllBytes("$root/Doom (USA).sfc")
-            $slots=[DoomSNESed.AudioRom]::Sounds($rom,"$root/build/editor-data")
+            $slots=[DoomSNESed.AudioRom]::Sounds($rom,"$root/../DoomSNESTools/build/editor-data")
             $door=$slots | Where-Object Wave -eq 6
             $resident=$project.Audio.Sounds | Where-Object Wave -eq 6
             if(![NativeAudioCheck]::At($apu,$door.Address,[byte[]]$resident.Data)){throw 'Resident door waveform was not uploaded'}
@@ -83,3 +83,4 @@ try {
     }
     'PASS: MIDI and MUS campaigns boot natively; DSP voices play; custom MIDI sequence and resident WAV reach SPC RAM; firing streams replacement pistol BRR through the retail turbo driver.' | Set-Content "$evidence/native-runtime-results.txt"
 } finally {foreach($key in $variables.Keys){[Environment]::SetEnvironmentVariable($key,$previous[$key],'Process')}}
+

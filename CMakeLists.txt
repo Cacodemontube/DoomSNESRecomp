@@ -1,10 +1,11 @@
-cmake_minimum_required(VERSION 3.20)
+﻿cmake_minimum_required(VERSION 3.20)
 project(DoomSNESRecomp C CXX)
 
 set(CMAKE_C_STANDARD 11)
 
 # Release pin for lobby matching. Release builds stamp the VERSION file so two
 # peers can prove they are the same build; everything else stamps "dev".
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" _GAME_VER_RAW)
 string(STRIP "${_GAME_VER_RAW}" GAME_RELEASE_VERSION)
 set(SNESRECOMP_BUILD_VERSION "" CACHE STRING
@@ -19,6 +20,8 @@ if(SNESRECOMP_BUILD_VERSION STREQUAL "")
         set(SNESRECOMP_BUILD_VERSION "dev")
     endif()
 endif()
+
+option(DOOM_TOOLS_PREVIEW "Build the tools-only PreviewEngine launcher" OFF)
 
 set(SNESRECOMP_ROOT "${CMAKE_SOURCE_DIR}/snesrecomp" CACHE PATH
     "Path to the snesrecomp checkout used by this game")
@@ -36,28 +39,124 @@ set(SNESRECOMP_ENABLE_MODS ON CACHE BOOL
     "Mod package loader + trusted plugins (required for every title)" FORCE)
 include(${SNESRECOMP_ROOT}/runner/runner.cmake)
 
+# Optional local two-stage optimization of the GSU interpreter. Ordinary
+# development/release builds remain independent of machine-local profiles.
+set(DOOM_GSU_PROFILE_MODE "OFF" CACHE STRING "GSU profile optimization: OFF, GENERATE or USE")
+set_property(CACHE DOOM_GSU_PROFILE_MODE PROPERTY STRINGS OFF GENERATE USE)
+set(DOOM_GSU_PROFILE_DIR "" CACHE PATH "Directory containing this build's GSU compiler profiles")
+if(NOT DOOM_GSU_PROFILE_MODE STREQUAL "OFF")
+    if(NOT CMAKE_C_COMPILER_ID STREQUAL "GNU" OR NOT DOOM_GSU_PROFILE_DIR)
+        message(FATAL_ERROR "GSU profiling requires GCC and DOOM_GSU_PROFILE_DIR")
+    endif()
+    if(DOOM_GSU_PROFILE_MODE STREQUAL "GENERATE")
+        set_property(SOURCE ${SNESRECOMP_ROOT}/runner/src/snes/superfx.c APPEND PROPERTY
+            COMPILE_OPTIONS "-fprofile-generate=${DOOM_GSU_PROFILE_DIR}" "-fprofile-update=atomic")
+        add_link_options("-fprofile-generate=${DOOM_GSU_PROFILE_DIR}")
+    elseif(DOOM_GSU_PROFILE_MODE STREQUAL "USE")
+        set_property(SOURCE ${SNESRECOMP_ROOT}/runner/src/snes/superfx.c APPEND PROPERTY
+            COMPILE_OPTIONS "-fprofile-use=${DOOM_GSU_PROFILE_DIR}" "-fprofile-correction")
+    else()
+        message(FATAL_ERROR "Unknown DOOM_GSU_PROFILE_MODE=${DOOM_GSU_PROFILE_MODE}")
+    endif()
+endif()
+
+option(DOOM_NATIVE_OPTIMIZATIONS "Use the optimized native CPU, PPU and high-resolution renderer" OFF)
+set(DOOM_NATIVE_PROFILE_MODE "OFF" CACHE STRING "Local GCC native profiling: OFF, GENERATE or USE")
+set_property(CACHE DOOM_NATIVE_PROFILE_MODE PROPERTY STRINGS OFF GENERATE USE)
+set(DOOM_NATIVE_PROFILE_DIR "" CACHE PATH "Local profiles for the optimized native core")
+set(_doom_runner_sources ${SNESRECOMP_RUNNER_SOURCES})
+if(DOOM_NATIVE_OPTIMIZATIONS AND NOT SNESRECOMP_ENABLE_TRACE AND NOT SNES_COSIM
+        AND DOOM_GSU_PROFILE_MODE STREQUAL "OFF")
+    # Keep the interpreter, its bus and the Super FX in the same translation
+    # unit. The standalone tests and debugger retain the regular runner list.
+    set(_doom_native_root "${SNESRECOMP_RUNNER_ROOT}/src")
+    list(REMOVE_ITEM _doom_runner_sources
+        ${_doom_native_root}/snes/interp816.c ${_doom_native_root}/snes/interp_bridge.c
+        ${_doom_native_root}/cpu_state.c ${_doom_native_root}/snes/cart.c
+        ${_doom_native_root}/snes/superfx.c)
+    list(APPEND _doom_runner_sources src/doom_cpu_core.c)
+    get_source_file_property(_doom_cpu_defs ${_doom_native_root}/cpu_state.c COMPILE_DEFINITIONS)
+    set_property(SOURCE src/doom_cpu_core.c APPEND PROPERTY COMPILE_DEFINITIONS
+        ${_doom_cpu_defs} SUPERFX_RECORD_HISTORY=0)
+    set(_doom_profile_sources src/doom_cpu_core.c
+        ${_doom_native_root}/snes/snes.c ${_doom_native_root}/snes/dma.c
+        ${_doom_native_root}/snes/apu.c ${_doom_native_root}/snes/dsp.c
+        ${_doom_native_root}/snes/spc.c ${_doom_native_root}/snes/ppu.c)
+endif()
+
 add_executable(DoomSNESRecomp
-    ${SNESRECOMP_RUNNER_SOURCES}
+    ${_doom_runner_sources}
     src/main.c
     src/host_contract.c
     src/game_rtl.c
     src/gen_stubs.c
     src/doom_video.c
     src/doom_renderer.c
+    src/doom_editor_patch.c
     src/doom_presentation.c
     src/doom_debug.c
     src/doom_input.c
+    src/doom_native_mouse.c
     src/doom_cheats.c
     src/doom_music.c
     src/doom_episodes.c
     src/doom_rotations.cpp
     src/doom_rotation_mod.c
     src/doom_crosshair.c
+    src/doom_faces.c
     src/doom_infighting.c
 )
 
-option(DOOM_DIAGNOSTIC_BUILD "Windows build that automatically writes a performance report ZIP" OFF)
+if(DOOM_NATIVE_OPTIMIZATIONS)
+    target_compile_definitions(DoomSNESRecomp PRIVATE
+        SNESRECOMP_PPU_TILE_SPAN=1 SNESRECOMP_PPU_EMPTY_SPRITE_ROWS=1
+        SNESRECOMP_PPU_FIXED_PALETTE_CACHE=1 DOOM_DIRECT_HOST_GEOMETRY_DEFAULT=1)
+endif()
+if(NOT DOOM_NATIVE_PROFILE_MODE STREQUAL "OFF")
+    if(NOT CMAKE_C_COMPILER_ID STREQUAL "GNU" OR NOT DOOM_NATIVE_PROFILE_DIR OR NOT _doom_profile_sources)
+        message(FATAL_ERROR "Native profiling needs GCC, DOOM_NATIVE_PROFILE_DIR and the optimized non-trace CPU core")
+    endif()
+    if(DOOM_NATIVE_PROFILE_MODE STREQUAL "GENERATE")
+        set(_doom_profile_flags "-fprofile-generate=${DOOM_NATIVE_PROFILE_DIR}" -fprofile-update=atomic)
+        target_link_options(DoomSNESRecomp PRIVATE "-fprofile-generate=${DOOM_NATIVE_PROFILE_DIR}")
+    elseif(DOOM_NATIVE_PROFILE_MODE STREQUAL "USE")
+        # A development edit can change the control flow of one profiled
+        # function. Let GCC warn and optimize that function without counts.
+        set(_doom_profile_flags "-fprofile-use=${DOOM_NATIVE_PROFILE_DIR}" -fprofile-correction -Wno-error=coverage-mismatch)
+    else()
+        message(FATAL_ERROR "Unknown DOOM_NATIVE_PROFILE_MODE=${DOOM_NATIVE_PROFILE_MODE}")
+    endif()
+    # These files are shared with unit tests. Only train the game executable.
+    foreach(_flag IN LISTS _doom_profile_flags)
+        set_property(SOURCE ${_doom_profile_sources} APPEND PROPERTY COMPILE_OPTIONS
+            "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,DoomSNESRecomp>:${_flag}>")
+    endforeach()
+endif()
+
+option(DOOM_REPLAY_PROFILE "Instrument private renderer jobs for local performance investigation" OFF)
+if(DOOM_REPLAY_PROFILE)
+    set_property(SOURCE src/doom_renderer.c APPEND PROPERTY COMPILE_DEFINITIONS DOOM_REPLAY_PROFILE=1)
+endif()
+option(DOOM_DIAGNOSTIC_BUILD "Build that automatically writes a performance report ZIP" OFF)
+option(DOOM_SINGLE_VIEW_EXPERIMENT "Compile isolated single-view high-resolution rendering research" OFF)
+if(DOOM_SINGLE_VIEW_EXPERIMENT)
+    set_property(SOURCE src/doom_renderer.c APPEND PROPERTY COMPILE_DEFINITIONS DOOM_SINGLE_VIEW_EXPERIMENT=1)
+endif()
+option(DOOM_TRIPLET_RESEARCH "Compile the opt-in background geometry research pipeline" OFF)
+if(DOOM_TRIPLET_RESEARCH)
+    set_property(SOURCE src/doom_renderer.c APPEND PROPERTY COMPILE_DEFINITIONS DOOM_TRIPLET_RESEARCH=1)
+endif()
 option(DOOM_SNESED_TEST "Enable the DoomSNESed test launcher and native level patches" OFF)
+
+if(DOOM_TOOLS_PREVIEW)
+    if(NOT WIN32 OR NOT DOOM_SNESED_TEST)
+        message(FATAL_ERROR "PreviewEngine requires Windows and DOOM_SNESED_TEST")
+    endif()
+    target_sources(DoomSNESRecomp PRIVATE src/preview_engine_gate.c)
+    target_compile_definitions(DoomSNESRecomp PRIVATE DOOM_TOOLS_PREVIEW=1)
+    set_target_properties(DoomSNESRecomp PROPERTIES OUTPUT_NAME "PreviewEngine")
+    target_link_libraries(DoomSNESRecomp PRIVATE user32)
+endif()
 if(DOOM_SNESED_TEST)
     add_library(DoomSNESAudio SHARED src/doom_audio_preview.c
         snesrecomp/runner/src/snes/apu.c snesrecomp/runner/src/snes/spc.c
@@ -69,7 +168,7 @@ if(DOOM_SNESED_TEST)
     if(MINGW)
         target_link_options(DoomSNESAudio PRIVATE -static-libgcc)
     endif()
-    target_sources(DoomSNESRecomp PRIVATE src/doom_editor.c src/doom_editor_patch.c)
+    target_sources(DoomSNESRecomp PRIVATE src/doom_editor.c)
     set_property(SOURCE src/main.c src/doom_editor.c APPEND PROPERTY
         COMPILE_DEFINITIONS DOOM_SNESED_TEST=1)
 endif()
@@ -87,12 +186,11 @@ if(DOOM_ENABLE_IPO)
     set_property(TARGET DoomSNESRecomp PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 endif()
 if(DOOM_DIAGNOSTIC_BUILD)
-    if(NOT WIN32)
-        message(FATAL_ERROR "DOOM_DIAGNOSTIC_BUILD currently requires Windows")
-    endif()
     target_sources(DoomSNESRecomp PRIVATE src/doom_diagnostic.c)
     target_compile_definitions(DoomSNESRecomp PRIVATE DOOM_DIAGNOSTIC_BUILD=1)
-    target_link_libraries(DoomSNESRecomp PRIVATE shell32 advapi32)
+    if(WIN32)
+        target_link_libraries(DoomSNESRecomp PRIVATE shell32 advapi32)
+    endif()
 endif()
 
 if(WIN32)
@@ -114,7 +212,15 @@ endif()
 # turns it into snesrecomp_rom_identity.h (SNESRECOMP_ROM_EXPECTED_SHA256 and
 # friends) for src/main.c, and tools/regen.sh, scripts/package_release.sh and
 # the release workflow read the same file. A revision bump is one edit there.
-snesrecomp_rom_identity(DoomSNESRecomp ${CMAKE_SOURCE_DIR}/rom_identity.txt)
+set(DOOM_XBAND_TEST_IDENTITY_FILE "" CACHE FILEPATH "Local XBAND fixture identity; never use for a distributable build")
+if(DOOM_XBAND_TEST_IDENTITY_FILE)
+    if(NOT DOOM_XBAND_EXPERIMENT)
+        message(FATAL_ERROR "A fixture ROM identity requires DOOM_XBAND_EXPERIMENT")
+    endif()
+    snesrecomp_rom_identity(DoomSNESRecomp "${DOOM_XBAND_TEST_IDENTITY_FILE}")
+else()
+    snesrecomp_rom_identity(DoomSNESRecomp ${CMAKE_SOURCE_DIR}/rom_identity.txt)
+endif()
 
 # Generated recompiler output. Not committed: it is derived from a copyrighted
 # ROM, so every developer regenerates it locally from their own copy -- and a
@@ -175,6 +281,8 @@ snesrecomp_target_rom_cache(DoomSNESRecomp)
 # Shared Dear ImGui pre-boot launcher (ROM picker, verification, display /
 # audio / input settings). Self-contained: it brings its own ImGui, GL link and
 # staged assets, and defines RECOMP_LAUNCHER so src/main.c compiles its GUI path.
+# Compact tools preview: no launcher, asset staging or code-generation wizard.
+if(NOT DOOM_TOOLS_PREVIEW)
 set(RECOMP_UI_ROOT "${CMAKE_SOURCE_DIR}/recomp-ui" CACHE PATH
     "Root directory of the recomp-ui launcher repo")
 if(NOT EXISTS "${RECOMP_UI_ROOT}/recomp_ui.cmake")
@@ -189,6 +297,15 @@ include(${RECOMP_UI_ROOT}/recomp_ui.cmake)
 recomp_target_launcher_ui(DoomSNESRecomp CONSOLE snes
     BOXART "${CMAKE_SOURCE_DIR}/launcher_assets/img/boxart.tga")
 target_compile_definitions(DoomSNESRecomp PRIVATE DOOM_LAUNCHER=1)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    option(DOOM_STEAM_DECK "Prefer the in-window ROM browser for Steam Deck" OFF)
+    if(DOOM_STEAM_DECK)
+        target_compile_definitions(DoomSNESRecomp PRIVATE DOOM_STEAM_DECK=1)
+    endif()
+endif()
+set_property(SOURCE "${RECOMP_UI_ROOT}/src/common/backends/imgui/launcher_imgui.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS DOOM_DISPLAY_VERSION="${GAME_RELEASE_VERSION}")
+target_sources(DoomSNESRecomp PRIVATE src/doom_launcher_xm.c)
 if(DOOM_SNESED_TEST)
     set_property(SOURCE "${RECOMP_UI_ROOT}/src/common/backends/imgui/launcher_imgui.cpp"
         APPEND PROPERTY COMPILE_DEFINITIONS DOOM_SNESED_TEST=1)
@@ -197,6 +314,30 @@ add_custom_command(TARGET DoomSNESRecomp POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_SOURCE_DIR}/logo1.png"
             "$<TARGET_FILE_DIR:DoomSNESRecomp>/assets/img/logo1.png")
+
+# The bundled XM decoder plays dread.xm in real time,including tracker loops.
+add_custom_command(TARGET DoomSNESRecomp POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+            "$<TARGET_FILE_DIR:DoomSNESRecomp>/launcher_assets"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/launcher_assets/dread.xm"
+            "${CMAKE_SOURCE_DIR}/launcher_assets/CLICK.wav"
+            "${CMAKE_SOURCE_DIR}/launcher_assets/SELECT.wav"
+            "${CMAKE_SOURCE_DIR}/launcher_assets/RETURN.wav"
+            "${CMAKE_SOURCE_DIR}/launcher_assets/GOOD.wav"
+            "${CMAKE_SOURCE_DIR}/launcher_assets/WRONG.wav"
+            "${CMAKE_SOURCE_DIR}/launcher_assets/MUSIC.txt"
+            "${CMAKE_SOURCE_DIR}/launcher_assets/PLAYER-LICENSE.txt"
+            "$<TARGET_FILE_DIR:DoomSNESRecomp>/launcher_assets")
+set_property(TARGET DoomSNESRecomp APPEND PROPERTY LINK_DEPENDS
+    "${CMAKE_SOURCE_DIR}/launcher_assets/dread.xm"
+    "${CMAKE_SOURCE_DIR}/launcher_assets/CLICK.wav"
+    "${CMAKE_SOURCE_DIR}/launcher_assets/SELECT.wav"
+    "${CMAKE_SOURCE_DIR}/launcher_assets/RETURN.wav"
+    "${CMAKE_SOURCE_DIR}/launcher_assets/GOOD.wav"
+    "${CMAKE_SOURCE_DIR}/launcher_assets/WRONG.wav"
+    "${CMAKE_SOURCE_DIR}/launcher_assets/MUSIC.txt"
+    "${CMAKE_SOURCE_DIR}/launcher_assets/PLAYER-LICENSE.txt")
 
 # Generate & rebuild from inside the launcher: pick ROM -> recompile locally
 # -> cmake --build -> relaunch. The implementation is the framework's; this
@@ -209,11 +350,148 @@ target_include_directories(DoomSNESRecomp PRIVATE
     ${SNESRECOMP_ROOT}/host
     ${RECOMP_UI_ROOT}/src)
 
-# Netplay is not built into this target.
-# No multitap: two seats, one controller per port.
+else()
+    target_compile_options(DoomSNESRecomp PRIVATE $<$<COMPILE_LANG_AND_ID:C,GNU>:-Os> $<$<COMPILE_LANG_AND_ID:CXX,GNU>:-Os>)
+    if(MINGW)
+        target_compile_options(DoomSNESRecomp PRIVATE -ffunction-sections)
+        target_link_options(DoomSNESRecomp PRIVATE -Wl,--gc-sections -s)
+    endif()
+endif()
+
+option(DOOM_XBAND_EXPERIMENT "Build isolated XBAND setup/protocol research prototype" OFF)
+if(DOOM_XBAND_EXPERIMENT)
+    if(DOOM_SNESED_TEST OR DOOM_DIAGNOSTIC_BUILD)
+        message(FATAL_ERROR "Use a separate build directory for the XBAND experiment")
+    endif()
+    target_sources(DoomSNESRecomp PRIVATE src/doom_xband_protocol.c src/doom_xband_bot.c src/doom_xband_local.cpp src/doom_xband_engine.c src/doom_xband_level.c src/doom_xband_runtime.c src/doom_xband_bus.c src/doom_xband_simulation.c src/doom_xband_session.c src/doom_xband_link.c src/doom_xband_sight.c src/doom_xband_controls.c src/doom_xband_settings.c)
+    target_include_directories(DoomSNESRecomp PRIVATE ${SNESRECOMP_ROOT}/lib/recomp-net/src)
+    target_sources(DoomSNESRecomp PRIVATE src/doom_xband_udp.c src/doom_xband_link_test_main.c src/doom_xband_lobby.c src/doom_xband_hud.c src/doom_xband_vote.c)
+    target_sources(DoomSNESRecomp PRIVATE src/doom_xband_native_bot.c)
+    target_sources(DoomSNESRecomp PRIVATE src/doom_xband_navigation.c)
+    target_sources(DoomSNESRecomp PRIVATE src/doom_xband_grid.c)
+    target_sources(DoomSNESRecomp PRIVATE src/doom_xband_ballot.c)
+    target_sources(DoomSNESRecomp PRIVATE src/doom_xband_menu.c)
+    target_sources(DoomSNESRecomp PRIVATE src/doom_xband_pregame.c)
+    target_sources(DoomSNESRecomp PRIVATE src/doom_xband_ice.c)
+    target_sources(DoomSNESRecomp PRIVATE src/doom_xband_online.c)
+    target_compile_features(DoomSNESRecomp PRIVATE cxx_std_17)
+    target_compile_definitions(DoomSNESRecomp PRIVATE DOOM_XBAND_EXPERIMENT=1)
+    set(DOOM_CHAT_SOUNDS
+        "${CMAKE_SOURCE_DIR}/launcher_assets/CHATSEND.wav"
+        "${CMAKE_SOURCE_DIR}/launcher_assets/CHATRECEIVE.wav")
+    add_custom_command(TARGET DoomSNESRecomp POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DOOM_CHAT_SOUNDS}
+            "$<TARGET_FILE_DIR:DoomSNESRecomp>/launcher_assets"
+        VERBATIM)
+    set_property(TARGET DoomSNESRecomp APPEND PROPERTY LINK_DEPENDS ${DOOM_CHAT_SOUNDS})
+    snesrecomp_enable_recomp_net(DoomSNESRecomp)
+endif()
 
 include(CTest)
+include(cmake/DoomUpdates.cmake)
+
 if(BUILD_TESTING)
+    add_executable(doom_quiescent_index_test tests/test_doom_quiescent_index.c)
+    target_include_directories(doom_quiescent_index_test PRIVATE ${SNESRECOMP_RUNNER_ROOT}/src/snes)
+    add_test(NAME doom_quiescent_index COMMAND doom_quiescent_index_test)
+    add_executable(doom_compact_rays_test tests/test_doom_compact_rays.c)
+    target_include_directories(doom_compact_rays_test PRIVATE src)
+    if(NOT MSVC)
+        target_link_libraries(doom_compact_rays_test PRIVATE m)
+    endif()
+    add_test(NAME doom_compact_rays COMMAND doom_compact_rays_test)
+    if(DOOM_XBAND_EXPERIMENT)
+        add_test(NAME doom_xband_udp COMMAND DoomSNESRecomp --xband-udp-test)
+        add_executable(doom_xband_lobby_test tests/test_doom_xband_lobby.c src/doom_xband_lobby.c src/doom_xband_vote.c src/doom_xband_settings.c
+            ${SNESRECOMP_ROOT}/lib/recomp-net/src/platform/rnet_platform.c)
+        target_include_directories(doom_xband_lobby_test PRIVATE src ${RECOMP_UI_ROOT}/src
+            ${SNESRECOMP_ROOT}/lib/recomp-net/src ${SNESRECOMP_ROOT}/lib/recomp-net/include)
+        if(WIN32)
+            target_link_libraries(doom_xband_lobby_test PRIVATE ws2_32 bcrypt)
+        endif()
+        add_test(NAME doom_xband_lobby COMMAND doom_xband_lobby_test)
+        add_executable(doom_xband_hud_test tests/test_doom_xband_hud.c src/doom_xband_hud.c
+            ${SNESRECOMP_ROOT}/runner/src/snes_overlay_draw.c)
+        target_include_directories(doom_xband_hud_test PRIVATE src ${SNESRECOMP_ROOT}/runner/src)
+        add_test(NAME doom_xband_hud COMMAND doom_xband_hud_test)
+        add_executable(doom_xband_vote_test tests/test_doom_xband_vote.c src/doom_xband_vote.c)
+        target_include_directories(doom_xband_vote_test PRIVATE src)
+        add_test(NAME doom_xband_vote COMMAND doom_xband_vote_test)
+        add_executable(doom_xband_menu_test tests/test_doom_xband_menu.c src/doom_xband_menu.c src/doom_xband_vote.c)
+        target_include_directories(doom_xband_menu_test PRIVATE src)
+        if(EXISTS "${CMAKE_SOURCE_DIR}/Doom (USA).sfc")
+            add_test(NAME doom_xband_menu COMMAND doom_xband_menu_test "${CMAKE_SOURCE_DIR}/Doom (USA).sfc")
+        endif()
+    endif()
+    add_executable(doom_xband_protocol_test tests/test_doom_xband_protocol.c src/doom_xband_protocol.c)
+    target_include_directories(doom_xband_protocol_test PRIVATE src)
+    add_test(NAME doom_xband_protocol COMMAND doom_xband_protocol_test)
+    add_executable(doom_xband_bot_test tests/test_doom_xband_bot.c src/doom_xband_bot.c src/doom_xband_protocol.c)
+    target_include_directories(doom_xband_bot_test PRIVATE src)
+    add_test(NAME doom_xband_bot COMMAND doom_xband_bot_test)
+    add_executable(doom_xband_engine_test tests/test_doom_xband_engine.c src/doom_xband_engine.c src/doom_xband_bus.c src/doom_xband_simulation.c src/doom_xband_settings.c src/doom_xband_level.c src/doom_xband_sight.c
+        ${SNESRECOMP_ROOT}/runner/src/snes/superfx.c ${SNESRECOMP_ROOT}/runner/src/crc32.c)
+    target_include_directories(doom_xband_engine_test PRIVATE src ${SNESRECOMP_ROOT}/runner/src)
+    target_sources(doom_xband_engine_test PRIVATE src/doom_xband_native_bot.c src/doom_xband_controls.c)
+    target_sources(doom_xband_engine_test PRIVATE src/doom_xband_navigation.c)
+    target_sources(doom_xband_engine_test PRIVATE src/doom_xband_grid.c)
+    add_executable(doom_xband_session_test tests/test_doom_xband_session.c src/doom_xband_session.c
+        src/doom_xband_simulation.c src/doom_xband_engine.c src/doom_xband_level.c
+        src/doom_xband_sight.c src/doom_xband_settings.c
+        ${SNESRECOMP_ROOT}/runner/src/snes/superfx.c ${SNESRECOMP_ROOT}/runner/src/crc32.c)
+    target_include_directories(doom_xband_session_test PRIVATE src ${SNESRECOMP_ROOT}/runner/src)
+    add_executable(doom_xband_link_test tests/test_doom_xband_link.c src/doom_xband_link.c
+        src/doom_xband_ballot.c src/doom_xband_vote.c
+        src/doom_xband_session.c src/doom_xband_simulation.c src/doom_xband_engine.c
+        src/doom_xband_level.c src/doom_xband_sight.c src/doom_xband_settings.c
+        ${SNESRECOMP_ROOT}/runner/src/snes/superfx.c ${SNESRECOMP_ROOT}/runner/src/crc32.c
+        ${SNESRECOMP_ROOT}/lib/recomp-net/src/auth/rnet_sha256.c)
+    target_include_directories(doom_xband_link_test PRIVATE src ${SNESRECOMP_ROOT}/runner/src ${SNESRECOMP_ROOT}/lib/recomp-net/src)
+    target_sources(doom_xband_link_test PRIVATE src/doom_xband_udp.c
+        ${SNESRECOMP_ROOT}/lib/recomp-net/src/platform/rnet_platform.c)
+    target_include_directories(doom_xband_link_test PRIVATE ${SNESRECOMP_ROOT}/lib/recomp-net/include)
+    if(WIN32)
+        target_link_libraries(doom_xband_link_test PRIVATE ws2_32 bcrypt)
+    endif()
+    add_executable(doom_xband_controls_test tests/test_doom_xband_controls.c src/doom_xband_controls.c)
+    target_include_directories(doom_xband_controls_test PRIVATE src)
+    add_test(NAME doom_xband_controls COMMAND doom_xband_controls_test)
+    add_executable(doom_xband_settings_test tests/test_doom_xband_settings.c src/doom_xband_settings.c)
+    target_include_directories(doom_xband_settings_test PRIVATE src)
+    target_compile_definitions(doom_xband_settings_test PRIVATE DOOM_XBAND_EXPERIMENT=1)
+    add_test(NAME doom_xband_settings COMMAND doom_xband_settings_test "${CMAKE_BINARY_DIR}/xband-settings-test.ini")
+    add_executable(doom_xband_rotations_test tests/doom_rotations_test.cpp src/doom_rotations.cpp)
+    target_include_directories(doom_xband_rotations_test PRIVATE src)
+    target_compile_features(doom_xband_rotations_test PRIVATE cxx_std_17)
+    target_compile_definitions(doom_xband_rotations_test PRIVATE DOOM_XBAND_EXPERIMENT=1)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/DOOM.WAD")
+        add_test(NAME doom_xband_rotations COMMAND doom_xband_rotations_test "${CMAKE_SOURCE_DIR}/DOOM.WAD" "${CMAKE_BINARY_DIR}/xband-rotation-test/sprites")
+    endif()
+    add_executable(doom_xband_marine_capture_test tests/test_doom_xband_marine_capture.c src/doom_xband_settings.c src/doom_rotations.cpp)
+    target_include_directories(doom_xband_marine_capture_test PRIVATE src)
+    target_compile_features(doom_xband_marine_capture_test PRIVATE cxx_std_17)
+    target_compile_definitions(doom_xband_marine_capture_test PRIVATE DOOM_XBAND_EXPERIMENT=1)
+    if(NOT MSVC)
+        target_link_libraries(doom_xband_marine_capture_test PRIVATE m)
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/DOOM.WAD" AND EXISTS "${CMAKE_SOURCE_DIR}/Doom (USA).sfc")
+        add_test(NAME doom_xband_marine_capture COMMAND doom_xband_marine_capture_test "${CMAKE_SOURCE_DIR}/Doom (USA).sfc" "${CMAKE_SOURCE_DIR}/DOOM.WAD" "${CMAKE_BINARY_DIR}/xband-marine-capture/sprites")
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/Doom (USA).sfc")
+        add_test(NAME doom_xband_engine_context COMMAND doom_xband_engine_test "${CMAKE_SOURCE_DIR}/Doom (USA).sfc")
+    endif()
+    set(DOOM_XBAND_TEST_SRAM "" CACHE FILEPATH "Optional local gameplay SRAM fixture for offline XBAND native engine tests")
+    set(DOOM_XBAND_TEST_DOOR_WORLD "" CACHE FILEPATH "Optional local Nuclear Plant world snapshot for native door regression")
+    set(DOOM_XBAND_TEST_DOOR_ROM "" CACHE FILEPATH "Local ROM matching the door world snapshot's fingerprint")
+    if(DOOM_XBAND_TEST_DOOR_WORLD AND DOOM_XBAND_TEST_DOOR_ROM)
+        add_test(NAME doom_xband_ceiling_players COMMAND doom_xband_engine_test "${DOOM_XBAND_TEST_DOOR_ROM}" --bot-snapshot "${DOOM_XBAND_TEST_DOOR_WORLD}" 2000)
+        add_test(NAME doom_xband_bot_pursuit COMMAND doom_xband_engine_test "${DOOM_XBAND_TEST_DOOR_ROM}" --bot-pursuit "${DOOM_XBAND_TEST_DOOR_WORLD}" 4000)
+    endif()
+    if(DOOM_XBAND_TEST_SRAM AND EXISTS "${CMAKE_SOURCE_DIR}/Doom (USA).sfc")
+        add_test(NAME doom_xband_engine_native COMMAND doom_xband_engine_test "${CMAKE_SOURCE_DIR}/Doom (USA).sfc" "${DOOM_XBAND_TEST_SRAM}")
+        add_test(NAME doom_xband_session_native COMMAND doom_xband_session_test "${CMAKE_SOURCE_DIR}/Doom (USA).sfc" "${DOOM_XBAND_TEST_SRAM}")
+        add_test(NAME doom_xband_link_native COMMAND doom_xband_link_test "${CMAKE_SOURCE_DIR}/Doom (USA).sfc" "${DOOM_XBAND_TEST_SRAM}")
+    endif()
     add_executable(doom_radius_filter_test tests/test_doom_radius_filter.c
         ${SNESRECOMP_ROOT}/runner/src/snes/superfx.c)
     target_include_directories(doom_radius_filter_test PRIVATE ${SNESRECOMP_ROOT}/runner/src)
@@ -401,7 +679,8 @@ if(BUILD_TESTING)
         target_link_libraries(doom_input_test PRIVATE m)
     endif()
     add_test(NAME doom_input COMMAND doom_input_test)
-    add_executable(doom_input_adapter_test tests/test_doom_input_adapter.c
+    add_executable(doom_input_adapter_test tests/test_doom_input_adapter.c src/doom_native_mouse.c
+        ${SNESRECOMP_ROOT}/runner/src/snes/joypad.c ${SNESRECOMP_ROOT}/runner/src/snes/mouse_serial.c
         ${SNESRECOMP_ROOT}/runner/src/snes/superfx.c)
     target_include_directories(doom_input_adapter_test PRIVATE src
         ${SNESRECOMP_RUNNER_INCLUDE_DIRS} ${SNESRECOMP_ROOT}/runner/src/desktop)
@@ -410,6 +689,16 @@ if(BUILD_TESTING)
         target_link_libraries(doom_input_adapter_test PRIVATE m)
     endif()
     add_test(NAME doom_input_adapter COMMAND doom_input_adapter_test)
+    add_executable(doom_native_mouse_adapter_test tests/test_doom_native_mouse_adapter.c
+        ${SNESRECOMP_ROOT}/runner/src/snes/joypad.c ${SNESRECOMP_ROOT}/runner/src/snes/mouse_serial.c)
+    target_include_directories(doom_native_mouse_adapter_test PRIVATE src
+        ${SNESRECOMP_RUNNER_INCLUDE_DIRS} ${SNESRECOMP_ROOT}/runner/src/desktop)
+    snesrecomp_target_sdl(doom_native_mouse_adapter_test)
+    if(NOT MSVC)
+        target_link_libraries(doom_native_mouse_adapter_test PRIVATE m)
+    endif()
+    add_test(NAME doom_native_mouse_adapter COMMAND doom_native_mouse_adapter_test)
+
     add_executable(host_clock_test ${SNESRECOMP_ROOT}/tests/host/host_clock_test.c
         ${SNESRECOMP_ROOT}/runner/src/desktop/host_clock.c)
     target_include_directories(host_clock_test PRIVATE ${SNESRECOMP_ROOT}/runner/src/desktop)
@@ -420,10 +709,28 @@ if(BUILD_TESTING)
         target_link_libraries(host_clock_test PRIVATE m)
     endif()
     add_test(NAME host_clock COMMAND host_clock_test)
+    add_executable(doom_osd_test ${SNESRECOMP_ROOT}/tests/osd/osd_test.c
+        ${SNESRECOMP_ROOT}/runner/src/snes_osd.c)
+    target_include_directories(doom_osd_test PRIVATE ${SNESRECOMP_RUNNER_INCLUDE_DIRS})
+    snesrecomp_target_sdl(doom_osd_test)
+    if(NOT MSVC)
+        target_link_libraries(doom_osd_test PRIVATE m)
+    endif()
+    add_test(NAME doom_osd COMMAND doom_osd_test)
     add_executable(doom_rotations_test tests/doom_rotations_test.cpp src/doom_rotations.cpp)
     add_executable(doom_crosshair_test tests/test_doom_crosshair.c)
     target_include_directories(doom_crosshair_test PRIVATE src)
     add_test(NAME doom_crosshair COMMAND doom_crosshair_test)
+    add_executable(doom_face_events_test tests/test_doom_face_events.c)
+    target_include_directories(doom_face_events_test PRIVATE src)
+    add_test(NAME doom_face_events COMMAND doom_face_events_test)
+    if(DOOM_XBAND_EXPERIMENT)
+        add_executable(doom_lobby_sounds_test tests/test_doom_lobby_sounds.cpp)
+        target_compile_features(doom_lobby_sounds_test PRIVATE cxx_std_17)
+        target_compile_definitions(doom_lobby_sounds_test PRIVATE DOOM_XBAND_EXPERIMENT=1)
+        target_include_directories(doom_lobby_sounds_test PRIVATE "${RECOMP_UI_ROOT}/src/common/backends/imgui")
+        add_test(NAME doom_lobby_sounds COMMAND doom_lobby_sounds_test "${CMAKE_SOURCE_DIR}/launcher_assets")
+    endif()
     target_include_directories(doom_rotations_test PRIVATE src)
     set(DOOM_TEST_WAD "" CACHE FILEPATH "Optional user-owned Doom/Ultimate Doom IWAD for rotation tests")
     if(DOOM_TEST_WAD)
@@ -460,12 +767,22 @@ if(BUILD_TESTING)
     add_executable(superfx_pixel_flush_test tests/test_superfx_pixel_flush.c)
     target_include_directories(superfx_pixel_flush_test PRIVATE ${SNESRECOMP_ROOT}/runner/src)
     add_test(NAME superfx_pixel_flush COMMAND superfx_pixel_flush_test)
+    add_executable(superfx_opcode_cache_test tests/test_superfx_opcode_cache.c)
+    target_include_directories(superfx_opcode_cache_test PRIVATE ${SNESRECOMP_ROOT}/runner/src)
+    add_test(NAME superfx_opcode_cache COMMAND superfx_opcode_cache_test)
+    add_executable(superfx_dispatch_test tests/test_superfx_dispatch.c)
+    target_include_directories(superfx_dispatch_test PRIVATE ${SNESRECOMP_ROOT}/runner/src)
+    add_test(NAME superfx_dispatch COMMAND superfx_dispatch_test)
     add_executable(doom_video_test tests/test_doom_video.c src/doom_video.c)
     target_include_directories(doom_video_test PRIVATE src)
     if(NOT MSVC)
         target_link_libraries(doom_video_test PRIVATE m)
     endif()
     add_test(NAME doom_video COMMAND doom_video_test)
+
+    add_executable(doom_native_upscale_test tests/test_doom_native_upscale.c)
+    target_include_directories(doom_native_upscale_test PRIVATE src)
+    add_test(NAME doom_native_upscale COMMAND doom_native_upscale_test)
 
     add_executable(doom_projection_test tests/doom_projection_test.c)
     if(NOT MSVC)
@@ -506,7 +823,8 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME doom_ppu_state COMMAND doom_ppu_state_test)
 
-    add_executable(doom_renderer_state_test tests/doom_renderer_state_test.c src/doom_rotations.cpp)
+    add_executable(doom_renderer_state_test tests/doom_renderer_state_test.c src/doom_rotations.cpp
+        src/doom_editor_patch.c ${SNESRECOMP_ROOT}/runner/src/sha256.c)
     target_include_directories(doom_renderer_state_test PRIVATE
         ${SNESRECOMP_ROOT}/runner/src)
     if(NOT MSVC)
@@ -519,12 +837,32 @@ if(BUILD_TESTING)
 
     add_executable(doom_renderer_replay_probe EXCLUDE_FROM_ALL
         tests/doom_renderer_replay_probe.c
+        src/doom_editor_patch.c ${SNESRECOMP_ROOT}/runner/src/sha256.c
         src/doom_rotations.cpp
         ${SNESRECOMP_ROOT}/runner/src/snes/superfx.c)
     target_include_directories(doom_renderer_replay_probe PRIVATE
         ${SNESRECOMP_ROOT}/runner/src)
     target_compile_definitions(doom_renderer_replay_probe PRIVATE DOOM_REPLAY_PARALLEL=1)
     snesrecomp_target_sdl(doom_renderer_replay_probe)
+    add_executable(doom_single_view_probe EXCLUDE_FROM_ALL
+        tests/doom_renderer_replay_probe.c
+        src/doom_editor_patch.c ${SNESRECOMP_ROOT}/runner/src/sha256.c
+        src/doom_rotations.cpp ${SNESRECOMP_ROOT}/runner/src/snes/superfx.c)
+    target_include_directories(doom_single_view_probe PRIVATE ${SNESRECOMP_ROOT}/runner/src)
+    target_compile_definitions(doom_single_view_probe PRIVATE DOOM_REPLAY_PARALLEL=1 DOOM_SINGLE_VIEW_PROBE=1)
+    snesrecomp_target_sdl(doom_single_view_probe)
+    if(NOT MSVC)
+        target_link_libraries(doom_single_view_probe PRIVATE m)
+    endif()
+    add_executable(doom_renderer_replay_reference_probe EXCLUDE_FROM_ALL
+        tests/doom_renderer_replay_probe.c
+        src/doom_editor_patch.c ${SNESRECOMP_ROOT}/runner/src/sha256.c
+        src/doom_rotations.cpp ${SNESRECOMP_ROOT}/runner/src/snes/superfx.c)
+    target_include_directories(doom_renderer_replay_reference_probe PRIVATE
+        ${SNESRECOMP_ROOT}/runner/src)
+    target_compile_definitions(doom_renderer_replay_reference_probe PRIVATE
+        DOOM_REPLAY_PARALLEL=1 SUPERFX_REFERENCE_CACHE=1)
+    snesrecomp_target_sdl(doom_renderer_replay_reference_probe)
     if(NOT MSVC)
         target_link_libraries(doom_renderer_replay_probe PRIVATE m)
     endif()

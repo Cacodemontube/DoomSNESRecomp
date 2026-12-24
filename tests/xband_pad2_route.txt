@@ -1,0 +1,20 @@
+# Exercise the host's actual second-seat input word, not the probe pad override.
+wait 400
+press start 1
+wait 150
+press start 1
+wait 150
+press a 1
+wait 150
+press a 1
+wait 500
+dump controls-before
+press p2:up 120
+dump controls-forward
+wait 30
+press p2:right 60
+dump controls-turn
+press p2:y 180
+dump controls-fire
+wait 30
+quit

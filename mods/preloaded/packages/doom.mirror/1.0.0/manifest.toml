@@ -1,0 +1,24 @@
+format_version = 1
+id = "doom.mirror"
+version = "1.0.0"
+name = "Mirror Mode"
+author = "DoomSNESRecomp contributors"
+description = "Explore familiar levels from a new perspective in single-player and XBAND."
+license = "PolyForm-Noncommercial-1.0.0"
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "doom-y"
+rom_sha256 = "d45e26eb10c323ecd480e5f2326b223e29264c3adde67f48f0d2791128e519e8"
+
+[[feature]]
+id = "mirror-mode"
+name = "Mirror Mode"
+description = "Mirror the level, marines, enemies, items and map. Turning and strafing follow your view. Your weapon, text and status bar keep their original orientation. In XBAND, the host mirrors the level for both players."
+group = "Presentation"
+default_enabled = false
+
+[[plugin]]
+feature = "mirror-mode"
+id = "doom.mirror.world"

@@ -17,6 +17,9 @@ typedef struct DoomRotationPatch {
  * scenery use short records: +23 is unrelated memory, not rloImage. */
 static inline bool DoomRotationsObjectFrameAllowed(unsigned type,unsigned image) {
     switch(type) {
+#ifdef DOOM_XBAND_EXPERIMENT
+    case 0:return image<=25;               /* Opponent marine, including corpse. */
+#endif
     case 6: return image>=26 && image<=32;   /* Zombieman */
     case 7: return image>=39 && image<=45;   /* shotgun guy */
     case 8: return image>=51 && image<=58;   /* imp */
@@ -34,7 +37,13 @@ static inline bool DoomRotationsObjectFrameAllowed(unsigned type,unsigned image)
 bool DoomRotationsEnabled(void);
 void DoomRotationsNativeOverrides(const uint8_t *original,const uint8_t *modified);
 bool DoomRotationsNativeOverride(unsigned image);
+/* Validate the chosen IWAD without activating sprites or writing a cache. */
+bool DoomRotationsCheckIWAD(const char *wad, char *error, size_t cap);
 bool DoomRotationsImport(const char *wad, const char *directory, char *error, size_t cap);
+#ifdef DOOM_XBAND_EXPERIMENT
+/* Scope the local presentation choice to this launch, including quick games. */
+void DoomXbandPrepareRotations(void);
+#endif
 void DoomRotationsClear(void);
 const DoomRotationPatch *DoomRotationsPatch(unsigned image, unsigned rotation);
 unsigned DoomRotationsDirection(int dx, int dy, unsigned facing);

@@ -4,6 +4,7 @@
 #include "doom_shading.h"
 #include "doom_sky.h"
 #include "doom_rotations.h"
+#include "doom_wall_rows.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -25,6 +26,11 @@ enum { DOOM_RES_SCREEN_PLANE = 4 };
  * distance. Together they sample one column per map unit, at every width.
  * The SNES aspect correction belongs to projection, not texture density. */
 #define DOOM_RES_WALL_TEXELS_PER_UNIT 1.0
+#if defined(DOOM_SINGLE_VIEW_EXPERIMENT) || defined(DOOM_SINGLE_VIEW_PROBE)
+enum { DOOM_RES_SPRITES = 280 }; /* Complete movable + fixed native pools. */
+#else
+enum { DOOM_RES_SPRITES = 84 };
+#endif
 /* Raster sample coordinates are bounded to the signed-int range. Preserve
  * floor's negative-coordinate behavior without a libm call for every texel. */
 static inline int DoomResolutionPixelFloor(double value) {
@@ -75,14 +81,20 @@ typedef struct DoomResolutionDitherColumn {
     bool valid[144*4];
 } DoomResolutionDitherColumn;
 static _Thread_local DoomResolutionDitherColumn *doom_resolution_dither_column;
+/* Intersection loops do not need texture/UV payloads from the large wall
+ * records. Cache only the geometry. Solidity can change independently. */
+typedef struct DoomResolutionRayInput {
+    double x1,z1,dx,dz;
+} DoomResolutionRayInput;
 typedef struct DoomResolutionScene {
     DoomResolutionSegment segments[DOOM_RES_SEGMENTS];
     unsigned count, sprite_count;
     uint16_t ray_segments[DOOM_RES_RAY_BINS][DOOM_RES_SEGMENTS];
     unsigned ray_count[DOOM_RES_RAY_BINS];
+    DoomResolutionRayInput ray_inputs[DOOM_RES_SEGMENTS];
     double ray_limit;
     bool rays_ready;
-    DoomResolutionSprite sprites[84];
+    DoomResolutionSprite sprites[DOOM_RES_SPRITES];
     uint8_t sectors[205 * 14];
     int view_z;
     double horizon_offset; /* Build-style vertical shear, in native world rows. */
@@ -92,8 +104,16 @@ typedef struct DoomResolutionScene {
     double plane_depth[205][2][144*4];
     uint8_t plane_light[205][2][144*4];
     bool plane_ready[205][2];
+    uint16_t plane_source[205][2];
     unsigned plane_scale;
     double plane_horizon;
+    /* Existing depth/light storage is a bounded physical table pool. */
+    uint32_t plane_cache_keys[410];
+    bool plane_cache_valid[410];
+    unsigned plane_cache_scale;
+    int plane_cache_view_z;
+    double plane_cache_horizon;
+
 } DoomResolutionScene;
 static inline unsigned DoomResolutionWord(const uint8_t *p) {
     return p[0] | ((unsigned)p[1] << 8);
@@ -206,11 +226,15 @@ static inline bool DoomResolutionCapture(DoomResolutionScene *scene,
  * test. The guarded retail WALLS table resolves every texture without
  * depending on which patches happen to be visible in this frame. All
  * heights and alternate texture translations use current private RAM. */
-static inline unsigned DoomResolutionRecoverEdges(DoomResolutionScene *scene,
-    const DoomResolutionScene *views,const uint8_t *ram,const uint8_t *rom,size_t size) {
+static inline unsigned DoomResolutionRecoverEdgesChecked(DoomResolutionScene *scene,
+    const DoomResolutionScene *views,const uint8_t *ram,const uint8_t *rom,size_t size,
+    unsigned *unsupported) {
     struct { uint16_t address; uint8_t h,w; bool valid; } textures[2][256]={0};
     unsigned bank=ram[0x7e],num=DoomResolutionWord(ram+0x92);
-    if(!num || num>2048 || size<0x200000)return 0;
+    if(!num || num>2048 || size<0x200000) {
+        if(unsupported)(*unsupported)++;
+        return 0;
+    }
     /* RLBuildVSegList3: WALLS bank $5b, table $0000, image headers $007e;
      * RLAddWallTexture: alternate ID table in cartridge RAM $4c36. */
     const uint8_t table_code[]={0xa3,0,0xa4,0x5b};
@@ -229,7 +253,7 @@ static inline unsigned DoomResolutionRecoverEdges(DoomResolutionScene *scene,
             textures[alt][id].address=patch;textures[alt][id].h=h;
             textures[alt][id].w=w;textures[alt][id].valid=true;
         }
-    }
+    } else if(unsupported)(*unsupported)++;
     for(unsigned view=0;view<3;view++)for(unsigned i=0;i<views[view].count;i++) {
         const DoomResolutionSegment *s=&views[view].segments[i];
         unsigned face=DoomResolutionRomAddress(bank,s->face);
@@ -259,19 +283,21 @@ static inline unsigned DoomResolutionRecoverEdges(DoomResolutionScene *scene,
     for(unsigned i=0;i<num && scene->count<DOOM_RES_SEGMENTS;i++) {
         unsigned address=DoomResolutionRomAddress(bank,
             (DoomResolutionWord(ram+0x88)+(i+1)*11)&0xffff);
-        if(address+11>size)continue;
+        if(address+11>size) { if(unsupported)(*unsupported)++;continue; }
         const uint8_t *raw=rom+address;
         DoomResolutionSegment edge={0};
         edge.vertex[0]=DoomResolutionWord(raw);edge.vertex[1]=DoomResolutionWord(raw+2);
         if(!DoomResolutionMapVertex(ram,edge.vertex[0],rom,size,&edge.x1,&edge.z1) ||
-           !DoomResolutionMapVertex(ram,edge.vertex[1],rom,size,&edge.x2,&edge.z2))continue;
+           !DoomResolutionMapVertex(ram,edge.vertex[1],rom,size,&edge.x2,&edge.z2)) {
+            if(unsupported)(*unsupported)++;continue;
+        }
         if((edge.z1<=0 && edge.z2<=0) || edge.z1*edge.x2-edge.x1*edge.z2<=1e-9)continue;
         if(edge.z1>0 && edge.z2>0 &&
            (fmin(edge.x1/edge.z1,edge.x2/edge.z2)>scene->ray_limit ||
             fmax(edge.x1/edge.z1,edge.x2/edge.z2)<-scene->ray_limit))continue;
         edge.face=(DoomResolutionWord(ram+0x94)+DoomResolutionWord(raw+7))&0xffff;
         unsigned fa=DoomResolutionRomAddress(bank,edge.face);
-        if(fa+4>size || rom[fa]>=205)continue;
+        if(fa+4>size || rom[fa]>=205) { if(unsupported)(*unsupported)++;continue; }
         edge.near_sector=rom[fa];edge.far_sector=UINT16_MAX;
         uint64_t edge_key=1+((uint64_t)edge.vertex[0] | ((uint64_t)edge.vertex[1]<<16) |
             ((uint64_t)edge.near_sector<<32));
@@ -287,7 +313,7 @@ static inline unsigned DoomResolutionRecoverEdges(DoomResolutionScene *scene,
             if((flags&2) || edge.ceiling_height>=scene->view_z)edge.flags|=0x20;
             if(edge.floor_height<scene->view_z)edge.flags|=0x40;
         } else {
-            if(rom[fa+1]>=205)continue;
+            if(rom[fa+1]>=205) { if(unsupported)(*unsupported)++;continue; }
             edge.far_sector=rom[fa+1];
             const uint8_t *far=scene->sectors+edge.far_sector*14;
             int floor=DoomResolutionSigned(far+2),ceil=DoomResolutionSigned(far+4);
@@ -314,7 +340,7 @@ static inline unsigned DoomResolutionRecoverEdges(DoomResolutionScene *scene,
             edge.texture_origin[c]=pegged ? edge.ceiling_height : c ? edge.lower_top :
                 (flags&1) ? edge.floor_height : edge.upper_bottom;
         }
-        if(!complete)continue;
+        if(!complete) { if(unsupported)(*unsupported)++;continue; }
         if(alt)edge.flags|=0x1000;
         edge.offset_x=raw[5];edge.offset_y=raw[6];edge.world_uv=true;
         edge.length=hypot(edge.x2-edge.x1,edge.z2-edge.z1);
@@ -322,6 +348,10 @@ static inline unsigned DoomResolutionRecoverEdges(DoomResolutionScene *scene,
         edge_keys[edge_slot]=edge_key;
     }
     return recovered;
+}
+static inline unsigned DoomResolutionRecoverEdges(DoomResolutionScene *scene,
+    const DoomResolutionScene *views,const uint8_t *ram,const uint8_t *rom,size_t size) {
+    return DoomResolutionRecoverEdgesChecked(scene,views,ram,rom,size,NULL);
 }
 /* The native two-pixel occlusion test can omit a wall which still covers a
  * high-resolution corner. Merge the independent visibility cameras before
@@ -411,6 +441,8 @@ static inline void DoomResolutionPrepareRays(DoomResolutionScene *scene) {
     memset(scene->ray_count,0,sizeof(scene->ray_count));
     for(unsigned i=0;i<scene->count;i++) {
         const DoomResolutionSegment *s=&scene->segments[i];
+        scene->ray_inputs[i]=(DoomResolutionRayInput){s->x1,s->z1,
+            s->x2-s->x1,s->z2-s->z1};
         double x1=s->x1,z1=s->z1,x2=s->x2,z2=s->z2;
         if(z1<=0 && z2<=0)continue;
         /* Clip only behind-eye endpoints. A tiny positive-depth segment
@@ -432,7 +464,10 @@ static inline void DoomResolutionPrepareRays(DoomResolutionScene *scene) {
     }
     scene->rays_ready=true;
 }
-static inline unsigned DoomResolutionCollectHits(const DoomResolutionScene *scene,
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#endif
+static unsigned DoomResolutionCollectHitsUnprepared(const DoomResolutionScene *scene,
     double ray, double depth_ratio, DoomResolutionHit *hits, bool stop_at_solid) {
     unsigned n = 0;
     double opaque_depth=INFINITY;
@@ -463,6 +498,51 @@ static inline unsigned DoomResolutionCollectHits(const DoomResolutionScene *scen
     }
     return n;
 }
+static inline unsigned DoomResolutionCollectHits(const DoomResolutionScene *scene, double ray,
+                                                 double depth_ratio, DoomResolutionHit *hits,
+                                                 bool stop_at_solid) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_expect(!scene->rays_ready, 0))
+#else
+    if (!scene->rays_ready)
+#endif
+        return DoomResolutionCollectHitsUnprepared(scene, ray, depth_ratio, hits, stop_at_solid);
+    unsigned n = 0;
+    double opaque_depth = INFINITY;
+    double limit = scene->ray_limit > 0 ? scene->ray_limit : 1.125;
+    int bin = (int)floor((ray + limit) * DOOM_RES_RAY_BINS / (2 * limit));
+    bool indexed = scene->rays_ready && bin >= 0 && bin < DOOM_RES_RAY_BINS;
+    unsigned candidates = indexed ? scene->ray_count[bin] : scene->count;
+    for (unsigned k = 0; k < candidates; k++) {
+        unsigned i = indexed ? scene->ray_segments[bin][k] : k;
+        const DoomResolutionRayInput *s = &scene->ray_inputs[i];
+        double dx = s->dx, dz = s->dz;
+        double denominator = dx - ray * dz;
+        if (fabs(denominator) < 1e-9) continue;
+        double t = (ray * s->z1 - s->x1) / denominator;
+        double z = s->z1 + t * dz;
+        /* Shared endpoints can differ by one floating-point rounding bit.
+         * This tolerance is a fraction of a texel, never a screen column. */
+        if (t < -1e-10 || t > 1 + 1e-10 || z <= 0 || depth_ratio <= 0) continue;
+        double depth = z / depth_ratio;
+        if (stop_at_solid && depth > opaque_depth) continue;
+        /* Look up the current flag only for an actual intersection.
+         * A door can change its blocking state without moving endpoints. */
+        if (stop_at_solid && (scene->segments[i].flags & 1)) {
+            opaque_depth = depth;
+            while (n && hits[n - 1].depth > depth) n--;
+        }
+        unsigned j = n;
+        while (j && hits[j - 1].depth > depth) {
+            hits[j] = hits[j - 1];
+            j--;
+        }
+        hits[j] = (DoomResolutionHit){i, depth};
+        n++;
+    }
+    return n;
+}
+
 static inline unsigned DoomResolutionHits(const DoomResolutionScene *scene,
     double ray, double depth_ratio, DoomResolutionHit *hits) {
     return DoomResolutionCollectHits(scene,ray,depth_ratio,hits,false);
@@ -476,27 +556,165 @@ static inline unsigned DoomResolutionLight(const DoomResolutionScene *scene,
     double level = scale >= 1 ? bright : dark - scale * (dark - bright);
     return (unsigned)fmax(bright, fmin(dark, level)) >> 3;
 }
-static inline void DoomResolutionPreparePlanes(DoomResolutionScene *scene,unsigned scale) {
-    if(scene->plane_scale==scale && scene->plane_horizon==scene->horizon_offset)return;
-    memset(scene->plane_ready,0,sizeof(scene->plane_ready));
-    scene->plane_scale=scale;scene->plane_horizon=scene->horizon_offset;
-    for(unsigned i=0;i<scene->count;i++) {
-        unsigned index=scene->segments[i].near_sector;
-        if(index>=205)continue;
-        const uint8_t *sector=scene->sectors+index*14;
-        for(unsigned ceiling=0;ceiling<2;ceiling++) {
-            if(scene->plane_ready[index][ceiling])continue;
-            double height=DoomResolutionSigned(sector+2+ceiling*2)-scene->view_z;
-            for(unsigned y=0;y<144*scale;y++) {
-                double sy=(y+0.5)/scale-DOOM_RES_HORIZON-scene->horizon_offset;
-                double depth=fabs(sy)>1e-9 ? fabs(height*DOOM_RES_VERTICAL_FOCAL/sy) : 7168;
-                scene->plane_depth[index][ceiling][y]=depth;
-                scene->plane_light[index][ceiling][y]=(uint8_t)DoomResolutionLight(scene,sector,depth,true);
+static inline void DoomResolutionPreparePlanesCold(DoomResolutionScene *scene, unsigned scale) {
+    memset(scene->plane_ready, 0, sizeof(scene->plane_ready));
+    scene->plane_scale = scale;
+    scene->plane_horizon = scene->horizon_offset;
+    uint16_t sources[1024] = {0};
+    uint32_t keys[1024];
+    for (unsigned i = 0; i < scene->count; i++) {
+        unsigned index = scene->segments[i].near_sector;
+        if (index >= 205) continue;
+        const uint8_t *sector = scene->sectors + index * 14;
+        for (unsigned ceiling = 0; ceiling < 2; ceiling++) {
+            if (scene->plane_ready[index][ceiling]) continue;
+            /* A scene shares camera,scale and horizon. Exact plane height
+             * and effective brightness completely identify these two tables. */
+            unsigned bright = sector[1] > scene->light_adjust ? sector[1] - scene->light_adjust : 0;
+            uint32_t key = DoomResolutionWord(sector + 2 + ceiling * 2) | (bright << 16);
+            unsigned hash = (key * 2654435761u) >> 22;
+            while (sources[hash] && keys[hash] != key) hash = (hash + 1) & 1023;
+            if (sources[hash]) {
+                scene->plane_source[index][ceiling] = (uint16_t)(sources[hash] - 1);
+                scene->plane_ready[index][ceiling] = true;
+                continue;
             }
-            scene->plane_ready[index][ceiling]=true;
+            unsigned source = index * 2 + ceiling;
+            sources[hash] = (uint16_t)(source + 1);
+            keys[hash] = key;
+            scene->plane_source[index][ceiling] = (uint16_t)source;
+            double height = DoomResolutionSigned(sector + 2 + ceiling * 2) - scene->view_z;
+            for (unsigned y = 0; y < 144 * scale; y++) {
+                double sy = (y + 0.5) / scale - DOOM_RES_HORIZON - scene->horizon_offset;
+                double depth = fabs(sy) > 1e-9 ? fabs(height * DOOM_RES_VERTICAL_FOCAL / sy) : 7168;
+                scene->plane_depth[index][ceiling][y] = depth;
+                scene->plane_light[index][ceiling][y] =
+                    (uint8_t)DoomResolutionLight(scene, sector, depth, true);
+            }
+            scene->plane_ready[index][ceiling] = true;
         }
     }
 }
+
+static inline void DoomResolutionPreparePlanes(DoomResolutionScene *scene, unsigned scale) {
+    if (scene->plane_scale == scale && scene->plane_horizon == scene->horizon_offset) return;
+    /* Changing camera-height contexts use the proven single-pass preparation.
+     * Seed its physical tables so an unchanged following context can reuse them. */
+    if (scene->plane_cache_scale != scale || scene->plane_cache_view_z != scene->view_z ||
+        scene->plane_cache_horizon != scene->horizon_offset) {
+        DoomResolutionPreparePlanesCold(scene, scale);
+        memset(scene->plane_cache_valid, 0, sizeof(scene->plane_cache_valid));
+        scene->plane_cache_scale = scale;
+        scene->plane_cache_view_z = scene->view_z;
+        scene->plane_cache_horizon = scene->horizon_offset;
+        for (unsigned s = 0; s < 205; s++)
+            for (unsigned c = 0; c < 2; c++)
+                if (scene->plane_ready[s][c]) {
+                    unsigned p = scene->plane_source[s][c];
+                    const uint8_t *sector = scene->sectors + s * 14;
+                    unsigned bright = sector[1] > scene->light_adjust ? sector[1] - scene->light_adjust : 0;
+                    scene->plane_cache_keys[p] = DoomResolutionWord(sector + 2 + c * 2) | (bright << 16);
+                    scene->plane_cache_valid[p] = true;
+                }
+        return;
+    }
+    memset(scene->plane_ready, 0, sizeof(scene->plane_ready));
+    scene->plane_scale = scale;
+    scene->plane_horizon = scene->horizon_offset;
+    uint16_t requested[1024] = {0}, representative[410], physical[410];
+    uint32_t keys[410];
+    unsigned groups = 0;
+    /* First identify every logical request; no storage may be overwritten yet. */
+    for (unsigned i = 0; i < scene->count; i++) {
+        unsigned index = scene->segments[i].near_sector;
+        if (index >= 205) continue;
+        const uint8_t *sector = scene->sectors + index * 14;
+        for (unsigned ceiling = 0; ceiling < 2; ceiling++) {
+            if (scene->plane_ready[index][ceiling]) continue;
+            unsigned bright = sector[1] > scene->light_adjust ? sector[1] - scene->light_adjust : 0;
+            uint32_t key = DoomResolutionWord(sector + 2 + ceiling * 2) | (bright << 16);
+            unsigned hash = (key * 2654435761u) >> 22;
+            while (requested[hash] && keys[requested[hash] - 1] != key) hash = (hash + 1) & 1023;
+            if (!requested[hash]) {
+                keys[groups] = key;
+                representative[groups] = (uint16_t)(index * 2 + ceiling);
+                requested[hash] = (uint16_t)(++groups);
+            }
+            scene->plane_source[index][ceiling] = (uint16_t)(requested[hash] - 1);
+            scene->plane_ready[index][ceiling] = true;
+        }
+    }
+    if (!groups) return;
+    uint16_t cached[1024] = {0};
+    bool reserved[410] = {0};
+    for (unsigned p = 0; p < 410; p++)
+        if (scene->plane_cache_valid[p]) {
+            uint32_t key = scene->plane_cache_keys[p];
+            unsigned hash = (key * 2654435761u) >> 22;
+            while (cached[hash] && scene->plane_cache_keys[cached[hash] - 1] != key) hash = (hash + 1) & 1023;
+            cached[hash] = (uint16_t)(p + 1);
+        }
+    /* Reserve ALL live cache hits before assigning storage to any miss. */
+    for (unsigned g = 0; g < groups; g++) {
+        unsigned hash = (keys[g] * 2654435761u) >> 22;
+        while (cached[hash] && scene->plane_cache_keys[cached[hash] - 1] != keys[g]) hash = (hash + 1) & 1023;
+        physical[g] = cached[hash] ? (uint16_t)(cached[hash] - 1) : UINT16_MAX;
+        if (physical[g] != UINT16_MAX) {
+            reserved[physical[g]] = true;
+        }
+    }
+    unsigned next = 0;
+    for (unsigned g = 0; g < groups; g++)
+        if (physical[g] == UINT16_MAX) {
+            while (next < 410 && reserved[next]) next++;
+            /* <=410 unique current requests guarantees an unreserved slot. */
+            unsigned p = next++;
+            reserved[p] = true;
+            physical[g] = (uint16_t)p;
+            unsigned index = representative[g] >> 1, ceiling = representative[g] & 1;
+            const uint8_t *sector = scene->sectors + index * 14;
+            double height = DoomResolutionSigned(sector + 2 + ceiling * 2) - scene->view_z;
+            for (unsigned y = 0; y < 144 * scale; y++) {
+                double sy = (y + 0.5) / scale - DOOM_RES_HORIZON - scene->horizon_offset;
+                double depth = fabs(sy) > 1e-9 ? fabs(height * DOOM_RES_VERTICAL_FOCAL / sy) : 7168;
+                scene->plane_depth[p >> 1][p & 1][y] = depth;
+                scene->plane_light[p >> 1][p & 1][y] =
+                    (uint8_t)DoomResolutionLight(scene, sector, depth, true);
+            }
+            scene->plane_cache_keys[p] = keys[g];
+            scene->plane_cache_valid[p] = true;
+        }
+    for (unsigned index = 0; index < 205; index++)
+        for (unsigned ceiling = 0; ceiling < 2; ceiling++)
+            if (scene->plane_ready[index][ceiling])
+                scene->plane_source[index][ceiling] = physical[scene->plane_source[index][ceiling]];
+}
+
+/* Native row for each expanded pixel. Avoid a variable division per
+ * wall or plane texel while preserving all four integer scale factors. */
+#define DOOM_ROW_1(y) y
+#define DOOM_ROW_2(y) y,y
+#define DOOM_ROW_3(y) y,y,y
+#define DOOM_ROW_4(y) y,y,y,y
+#define DOOM_ROWS_12(R,y) R(y),R(y+1),R(y+2),R(y+3),R(y+4),R(y+5), \
+                           R(y+6),R(y+7),R(y+8),R(y+9),R(y+10),R(y+11)
+#define DOOM_ROWS_144(R) { DOOM_ROWS_12(R,0), DOOM_ROWS_12(R,12), DOOM_ROWS_12(R,24), \
+                           DOOM_ROWS_12(R,36), DOOM_ROWS_12(R,48), DOOM_ROWS_12(R,60), \
+                           DOOM_ROWS_12(R,72), DOOM_ROWS_12(R,84), DOOM_ROWS_12(R,96), \
+                           DOOM_ROWS_12(R,108), DOOM_ROWS_12(R,120), DOOM_ROWS_12(R,132) }
+static inline const uint8_t *DoomResolutionNativeRows(unsigned scale) {
+    static const uint8_t rows[4][144*4] = {
+        DOOM_ROWS_144(DOOM_ROW_1), DOOM_ROWS_144(DOOM_ROW_2),
+        DOOM_ROWS_144(DOOM_ROW_3), DOOM_ROWS_144(DOOM_ROW_4)
+    };
+    return scale >= 1 && scale <= 4 ? rows[scale - 1] : NULL;
+}
+#undef DOOM_ROWS_144
+#undef DOOM_ROWS_12
+#undef DOOM_ROW_1
+#undef DOOM_ROW_2
+#undef DOOM_ROW_3
+#undef DOOM_ROW_4
 
 static inline void DoomResolutionPlane(DoomResolutionScene *scene,
     const uint8_t *rom, unsigned sector_index, bool ceiling,
@@ -508,8 +726,13 @@ static inline void DoomResolutionPlane(DoomResolutionScene *scene,
     int height = DoomResolutionSigned(sector + (ceiling ? 4 : 2)) - scene->view_z;
     unsigned dither_x=(unsigned)DoomResolutionPixelFloor(rx);
     int sky_x=DoomResolutionPixelFloor(rx+108);
+    const uint8_t *native_rows=DoomResolutionNativeRows(scale);
+    bool cached=scene->plane_scale==scale && scene->plane_ready[sector_index][ceiling];
+    unsigned source=cached ? scene->plane_source[sector_index][ceiling] : 0;
+    const double *cached_depth=scene->plane_depth[source>>1][source&1];
+    const uint8_t *cached_light=scene->plane_light[source>>1][source&1];
     for (int y = from; y < to; y++) {
-        unsigned native_y = (unsigned)y / scale;
+        unsigned native_y = native_rows ? native_rows[y] : (unsigned)y / scale;
         if (!visible[native_y]) continue;
         unsigned color;
         double plane_depth = INFINITY;
@@ -517,13 +740,22 @@ static inline void DoomResolutionPlane(DoomResolutionScene *scene,
             int sky_y = DoomResolutionPixelFloor((y + 0.5) / scale - scene->horizon_offset);
             color = rom[DoomSkyRomOffset((uint16_t)angle,
                 sky_x, (unsigned)sky_y, scene->sky2)];
+            /* Sky is drawn at infinity, but its sector ceiling still clips
+             * objects behind that plane. This depth is consumed only by
+             * sprite composition; world/sky portal drawing stays unchanged. */
+            if(depths) {
+
+                double sy=(y+0.5)/scale-DOOM_RES_HORIZON-scene->horizon_offset;
+                plane_depth=cached ? cached_depth[y] :
+                    fabs(sy)>1e-9 ? fabs(height*DOOM_RES_VERTICAL_FOCAL/sy) : 7168;
+            }
         } else {
-            bool cached=scene->plane_scale==scale && scene->plane_ready[sector_index][ceiling];
+
             double sy = ((y + 0.5) / scale - DOOM_RES_HORIZON - scene->horizon_offset);
-            double depth = cached ? scene->plane_depth[sector_index][ceiling][y] :
+            double depth = cached ? cached_depth[y] :
                 fabs(sy) > 1e-9 ? fabs(height * DOOM_RES_VERTICAL_FOCAL / sy) : 7168;
             plane_depth = depth;
-            unsigned row = cached ? scene->plane_light[sector_index][ceiling][y] : DoomResolutionLight(scene, sector, depth, true);
+            unsigned row = cached ? cached_light[y] : DoomResolutionLight(scene, sector, depth, true);
             row += ((dither_x ^ native_y) & 1) ? 0 : 1;
             color = rom[0x1cde00 + (scene->invulnerable ? 32 : row) * 256 + sector[8 + ceiling]];
             if(doom_resolution_dither_column) {
@@ -537,7 +769,7 @@ static inline void DoomResolutionPlane(DoomResolutionScene *scene,
             doom_resolution_dither_column->valid[y]=false;
         ((uint32_t *)(dst + (size_t)(y + 23 * scale) * pitch))[x] =
             palettes[native_y][color];
-        if (depths) depths[y] = plane_depth;
+        if (depths && plane_depth<depths[y]) depths[y] = plane_depth;
     }
 }
 static inline double DoomResolutionWallCoordinate(const DoomResolutionSegment *seg,
@@ -651,15 +883,28 @@ static inline void DoomResolutionWall(DoomResolutionScene *scene,
         (native_uv ? centre_v : seg->phase_v[component]) : scene->view_z-origin-seg->offset_y;
     base+=(DOOM_RES_HORIZON+scene->horizon_offset)*depth/DOOM_RES_VERTICAL_FOCAL-0.5*step;
     const unsigned light_base=0x1cde00+(scene->invulnerable ? 32 : row)*256;
+    const uint32_t *common_palette=DoomWallRowsResolve(palettes,visible);
+    if(common_palette){
+        for(int y=from;y<to;y++){
+            double texture_v=base-y*step;
+            unsigned v=(unsigned)DoomResolutionPixelFloor(texture_v)&(h-1);
+            unsigned color=rom[light_base+column[v]];
+            ((uint32_t *)(dst+(size_t)(y+23*scale)*pitch))[x]=common_palette[color];
+            if(depths && depth<depths[y])depths[y]=depth;
+            if(doom_resolution_dither_column)doom_resolution_dither_column->valid[y]=false;
+        }
+        return;
+    }
+    const uint8_t *native_rows=DoomResolutionNativeRows(scale);
     for (int y = from; y < to; y++) {
-        unsigned native_y = (unsigned)y / scale;
+        unsigned native_y = native_rows ? native_rows[y] : (unsigned)y / scale;
         if (!visible[native_y]) continue;
         double texture_v=base-y*step;
         unsigned v = (unsigned)DoomResolutionPixelFloor(texture_v) & (h - 1);
         unsigned color = rom[light_base + column[v]];
         ((uint32_t *)(dst + (size_t)(y + 23 * scale) * pitch))[x] =
             palettes[native_y][color];
-        if (depths) depths[y] = depth;
+        if (depths && depth<depths[y]) depths[y] = depth;
         if(doom_resolution_dither_column)doom_resolution_dither_column->valid[y]=false;
     }
 }
@@ -843,7 +1088,7 @@ static inline void DoomResolutionMergeSprites(DoomResolutionScene *dst,
             unsigned j;
             for(j=0;j<dst->sprite_count;j++)
                 if(dst->sprites[j].identity==source->identity)break;
-            if(j<dst->sprite_count || dst->sprite_count>=84)continue;
+            if(j<dst->sprite_count || dst->sprite_count>=DOOM_RES_SPRITES)continue;
             DoomResolutionSprite sprite=*source;
             sprite.x=source->x*cos(yaw)+source->depth*sin(yaw);
             sprite.depth=source->depth*cos(yaw)-source->x*sin(yaw);
@@ -886,7 +1131,7 @@ static inline bool DoomResolutionDecodeSprite(const uint8_t *rom, size_t size,
 }
 static inline const uint8_t *DoomResolutionSpriteColumn(DoomResolutionScene *scene,
     const uint8_t *rom, size_t size, const DoomResolutionSprite *sprite, unsigned u) {
-    if(u>=sprite->width || !sprite->height)return NULL;
+    if(u>=sprite->width || !sprite->height || sprite->height>256)return NULL;
     if(sprite->flip)u=sprite->width-1-u;
     if(sprite->rotation) {
         static _Thread_local uint8_t pixels[256];
@@ -915,7 +1160,7 @@ static inline void DoomResolutionSprites(DoomResolutionScene *scene,
     const bool visible[144],double *depths) {
     for(unsigned i=0;i<scene->sprite_count;i++) {
         DoomResolutionSprite *sprite=&scene->sprites[i];
-        if(sprite->depth<=0 || !sprite->width || !sprite->height ||
+        if(sprite->depth<=0 || !sprite->width || !sprite->height || sprite->height>256 ||
             sprite->map<0xde || sprite->map>0xfe)continue;
         /* RLVObjs supplies the original integer left edge. RLTraceO3 samples
          * horizontally at aspect-adjusted depth (1.25), while RLTraceO uses
@@ -950,6 +1195,13 @@ static inline void DoomResolutionSprites(DoomResolutionScene *scene,
             }
             continue;
         }
+        /* Each horizontal tap samples one immutable column throughout this
+         * sprite span. Copy lazily: rotated columns share a scratch pointer,
+         * and two native columns may occupy the same decode-cache slot. */
+        uint8_t sample_columns[2][256];
+        bool sample_loaded[2]={false,false},sample_valid[2]={false,false};
+        int sample_u[2]={DoomResolutionPixelFloor(u-spread),
+                         DoomResolutionPixelFloor(u+spread)};
         for(int y=first;y<last;y++) {
             unsigned ny=y/scale;
             if(!visible[ny] || depth>depths[y]+0.001)continue;
@@ -958,12 +1210,18 @@ static inline void DoomResolutionSprites(DoomResolutionScene *scene,
             unsigned red=0,green=0,blue=0,covered=0;
             unsigned taps=spread>0 ? 4 : 1;
             for(unsigned tap=0;tap<taps;tap++) {
-                int tu=DoomResolutionPixelFloor(u+(tap&1 ? spread : -spread));
+                unsigned sample=tap&1;
+                int tu=sample_u[sample];
                 int tv=DoomResolutionPixelFloor(v+(tap&2 ? spread : -spread)*DOOM_FOCAL/vertical_focal);
                 unsigned raw=0;
                 if(tu>=0 && tu<sprite->width && tv>=0 && tv<sprite->height) {
-                    const uint8_t *column=DoomResolutionSpriteColumn(scene,rom,size,sprite,tu);
-                    if(column)raw=column[tv];
+                    if(!sample_loaded[sample]) {
+                        const uint8_t *column=DoomResolutionSpriteColumn(scene,rom,size,sprite,tu);
+                        sample_valid[sample]=column!=NULL;
+                        if(column)memcpy(sample_columns[sample],column,sprite->height);
+                        sample_loaded[sample]=true;
+                    }
+                    if(sample_valid[sample])raw=sample_columns[sample][tv];
                 }
                 uint32_t color=*target;
                 if(raw) {

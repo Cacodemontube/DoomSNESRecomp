@@ -1,14 +1,15 @@
 param(
     [Parameter(Mandatory=$true)][string]$BuildDirectory,
     [Parameter(Mandatory=$true)][ValidateSet('x64','x86')][string]$Architecture,
-    [string]$Objdump = 'C:/msys64/mingw64/bin/objdump.exe'
+    [string]$Objdump = 'C:/msys64/mingw64/bin/objdump.exe',
+    [string]$OutputDirectory = 'dist'
 )
 $ErrorActionPreference = 'Stop'
 $root = [System.IO.Path]::GetFullPath("$PSScriptRoot/..")
 $build = [System.IO.Path]::GetFullPath((Join-Path $root $BuildDirectory))
 $version = (Get-Content "$root/VERSION" -Raw).Trim()
 $name = "DoomSNESRecomp-v$version-Windows-$Architecture"
-$stage = Join-Path $root "dist/$name"
+$stage = Join-Path (Join-Path $root $OutputDirectory) $name
 if (Test-Path -LiteralPath $stage) { throw "Staging directory already exists: $stage" }
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 $exe = Join-Path $build 'DoomSNESRecomp.exe'
@@ -19,13 +20,36 @@ $machine = [BitConverter]::ToUInt16($data, $pe + 4)
 $expected = if ($Architecture -eq 'x64') { 0x8664 } else { 0x14c }
 if ($machine -ne $expected) { throw "Executable architecture does not match $Architecture" }
 Copy-Item -LiteralPath $exe -Destination $stage
-foreach ($folder in @('assets', 'mods')) {
-    if (!(Test-Path -LiteralPath "$build/$folder")) { throw "Missing runtime directory: $folder" }
-    Copy-Item -LiteralPath "$build/$folder" -Destination $stage -Recurse
+$cache = Get-Content -LiteralPath "$build/CMakeCache.txt"
+if ($cache -match '^DOOM_UPDATE_DEMO:STRING=.+') { throw 'Do not publish an offline update simulation.' }
+Copy-Item -LiteralPath "$build/assets" -Destination $stage -Recurse
+$manifests = Get-ChildItem -Path "$build/mods/preloaded/packages/doom.*/*/manifest.toml" -File
+if (!$manifests) { throw 'Bundled mod manifests missing.' }
+foreach ($manifest in $manifests) {
+    $relative = $manifest.FullName.Substring($build.Length + 1)
+    $target = Join-Path $stage $relative
+    New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+    Copy-Item -LiteralPath $manifest.FullName -Destination $target
 }
-Get-ChildItem -LiteralPath "$stage/mods" -Recurse -File |
-    Where-Object { $_.Name -in @('state.toml','state.toml.tmp') } |
-    ForEach-Object { Remove-Item -LiteralPath $_.FullName }
+New-Item -ItemType Directory -Path "$stage/launcher_assets" -Force | Out-Null
+$launcherFiles = @('dread.xm','MUSIC.txt','PLAYER-LICENSE.txt','CLICK.wav','SELECT.wav','RETURN.wav','GOOD.wav','WRONG.wav')
+if ($cache -match '^DOOM_XBAND_EXPERIMENT:BOOL=ON') { $launcherFiles += @('CHATRECEIVE.wav','CHATSEND.wav') }
+foreach ($file in $launcherFiles) {
+    Copy-Item -LiteralPath "$build/launcher_assets/$file" -Destination "$stage/launcher_assets/$file"
+}
+New-Item -ItemType Directory -Path "$stage/licenses" -Force | Out-Null
+if ($cache -match '^DOOM_RELEASE_UPDATES:BOOL=ON') {
+    (Get-Content -LiteralPath "$root/src/third_party/jsmn.h" -Raw).Split([string[]]@('*/'),2,[StringSplitOptions]::None)[0] |
+        Set-Content -LiteralPath "$stage/licenses/jsmn.txt" -Encoding ASCII
+    if (Test-Path -LiteralPath "$build/licenses/curl") {
+        Copy-Item -LiteralPath "$build/licenses/curl" -Destination "$stage/licenses/curl" -Recurse
+    } elseif (Test-Path -LiteralPath "$build/licenses/zlib.txt") {
+        Copy-Item -LiteralPath "$build/licenses/zlib.txt" -Destination "$stage/licenses/zlib.txt"
+    }
+}
+if ($cache -match '^SNESRECOMP_NET_ICE:BOOL=ON') {
+    Copy-Item -LiteralPath "$root/snesrecomp/lib/recomp-net/third_party/libjuice/LICENSE" -Destination "$stage/licenses/libjuice.txt"
+}
 # Resolve imports recursively; only Windows system libraries stay external.
 $system = '^(api-ms-|ext-ms-|kernel32|user32|gdi32|advapi32|shell32|ole32|oleaut32|comdlg32|comctl32|imm32|version|winmm|ws2_32|secur32|bcrypt|crypt32|ntdll|msvcrt|ucrtbase|setupapi|hid|cfgmgr32|dwmapi|shlwapi|opengl32|glu32|d2d1|dwrite|d3d[0-9]*|dxgi|dxguid|dinput8|dsound|powrprof|iphlpapi|propsys|rpcrt4|wintrust|normaliz|wldap32|winhttp|wininet|psapi|dbghelp|uxtheme|msimg32|avrt|mf|mfplat|mfreadwrite|mfuuid|ksuser)(\.|-)'
 $queue = New-Object 'System.Collections.Generic.Queue[string]'

@@ -1,7 +1,9 @@
-#include "doom_input.h"
+﻿#include "doom_input.h"
+#include "doom_native_mouse.h"
 #include "doom_input_math.h"
 #include "doom_music.h"
 #include "doom_presentation.h"
+#include "doom_renderer.h"
 #include "common_cpu_infra.h"
 #include "mod_runtime.h"
 #include "snes/cart.h"
@@ -16,6 +18,7 @@ static SDL_Window *captured_window;
 static SuperFx *hook_core;
 static unsigned field, last_movement;
 static int gameplay;
+static int match_mode;
 static int menu_pointer_enabled, menu_pointer_seen, menu_cursor_hidden;
 static double menu_pointer_x, menu_pointer_y;
 static unsigned movement_updates, turns;
@@ -45,14 +48,14 @@ static int RamSigned(SuperFx *fx,unsigned address) {
 typedef struct DoomInputRollback {
     double yaw, z, velocity;
     unsigned field, last_movement, jump_field, movement_updates, turns, weapon_selections;
-    int gameplay, weapon, jump_queued, jump_active, crouch_active, map_wheel;
+    int gameplay, weapon, jump_queued, jump_active, crouch_active, map_wheel,match_mode;
 } DoomInputRollback;
 size_t DoomInputRollbackBound(void) { return sizeof(DoomInputRollback); }
 size_t DoomInputRollbackSave(void *data,size_t capacity) {
     if(!data || capacity<sizeof(DoomInputRollback))return 0;
     DoomInputRollback state={yaw_counts,jump_z,jump_velocity,field,last_movement,jump_field,
         movement_updates,turns,weapon_selections,gameplay,queued_weapon,jump_queued,jump_active,
-        crouch_active,map_wheel};
+        crouch_active,map_wheel,match_mode};
     memcpy(data,&state,sizeof(state));return sizeof(state);
 }
 int DoomInputRollbackLoad(const void *data,size_t size) {
@@ -62,7 +65,7 @@ int DoomInputRollbackLoad(const void *data,size_t size) {
     field=state.field;last_movement=state.last_movement;jump_field=state.jump_field;
     movement_updates=state.movement_updates;turns=state.turns;weapon_selections=state.weapon_selections;
     gameplay=state.gameplay;queued_weapon=state.weapon;jump_queued=state.jump_queued;
-    jump_active=state.jump_active;crouch_active=state.crouch_active;map_wheel=state.map_wheel;
+    jump_active=state.jump_active;crouch_active=state.crouch_active;map_wheel=state.map_wheel;match_mode=state.match_mode;
     return true;
 }
 void DoomInputSpeculativeFrame(void) { ++field; }
@@ -147,19 +150,21 @@ static void MenuCursor(int hide) {
     menu_cursor_hidden=hide;
 }
 void DoomInputSuspended(int value) {
+    DoomNativeMouseSuspended(value);
     suspended = value;
     if(value)MenuCursor(0);
     if(value) { crouch_key=map_wheel=0;menu_pointer_seen=0; }
     if (value) { CaptureMouse(NULL); yaw_counts = 0; queued_weapon = -1;jump_queued=0; menu_motion=0;menu_steps=menu_click=menu_release=0;menu_pad=0;menu_until=0; released = 1; block_keys_next = 1; }
 }
 void DoomInputReset(void) {
+    DoomNativeMouseReset();
     MenuCursor(0);
     yaw_counts = pitch = 0;
     CaptureMouse(NULL);
     released = suspended ? 1 : 0;
     field = last_movement = 0;
     menu_pointer_seen=0;
-    gameplay = 0;
+    gameplay = match_mode = 0;
     movement_updates = turns = 0;
     blocked_buttons = 0;
     memset(blocked_keys, 0, sizeof(blocked_keys));
@@ -183,6 +188,7 @@ void DoomInputShutdown(void) {
  * presentation replays never inherit this gameplay hook. */
 static void MouseTurn(SuperFx *fx, uint32_t pc, void *context) {
     (void)pc; (void)context;
+    if(match_mode)return;
     last_movement = field;
     gameplay = 1;
     movement_updates++;
@@ -232,7 +238,7 @@ static void MouseTurn(SuperFx *fx, uint32_t pc, void *context) {
     unsigned address = object + kPlayerAngle;
     uint16_t angle = superfx_ram_peek(fx, address) |
         ((unsigned)superfx_ram_peek(fx, address + 1) << 8);
-    angle = DoomMouseAngle(angle, counts);
+    angle = DoomMouseAngle(angle, DoomRendererMirrorControls() ? -counts : counts);
     turns++;
     fx->ram[address] = (uint8_t)angle;
     fx->ram[address + 1] = (uint8_t)(angle >> 8);
@@ -297,8 +303,14 @@ static void MenuWindowPosition(double x,double y,int click) {
     else menu_pointer_seen=0;
 }
 void DoomInputBeforeFrame(void) {
+    DoomNativeMouseBeforeFrame();
+    if(DoomNativeMousePort()&&captured_window){CaptureMouse(NULL);DoomNativeMouseReset();}
     ReadSettings();
     ++field;
+    if(match_mode) {
+        last_movement=field;gameplay=1;
+        if(DoomNativeMenuActive()){yaw_counts=0;queued_weapon=-1;}
+    }
     if(DoomNativeMenuActive())CaptureMouse(NULL);
     if(!gameplay || suspended)jump_field=field;
     if(hook_core && RamSigned(hook_core,0x2c)!=0)jump_active=jump_queued=0;
@@ -385,25 +397,48 @@ void DoomInputGetStats(DoomInputStats *out) {
         gameplay, captured_window != NULL, DoomInputPitch(),weapon_requests,weapon_selections,jump_active,suspended};
 }
 int DoomInputMotion(double x, double y) {
+    if(DoomNativeMousePort())return DoomNativeMouseMotion(x,y);
     if (!enabled || !gameplay || suspended || !isfinite(x) || !isfinite(y)) return 0;
     yaw_counts = fmax(-256, fmin(256, yaw_counts + x * sensitivity));
     if (look_enabled) pitch = DoomMousePitch(pitch, y * sensitivity, invert_y);
     return 1;
+}
+void DoomInputSetMatchMode(int active) {
+    active=active!=0;if(active==match_mode)return;
+    match_mode=active;yaw_counts=0;queued_weapon=-1;
+    jump_queued=jump_active=crouch_key=crouch_active=map_wheel=0;
+    if(active){last_movement=field;gameplay=1;}
+}
+void DoomInputPeekMatchCommand(DoomInputMatchCommand *out) {
+    if(!out)return;
+    *out=(DoomInputMatchCommand){0};
+    if(!match_mode || !enabled || suspended || DoomNativeMenuActive())return;
+    /* Send ordinary world-space commands. A remote peer or bot never needs
+     * to know whether this player is looking at a mirrored view. */
+    out->modern=1;
+    out->yaw=(int16_t)DoomMouseAngle(0,DoomRendererMirrorControls()?-yaw_counts:yaw_counts);
+    out->weapon=(uint8_t)(queued_weapon+1);
+}
+void DoomInputCommitMatchCommand(void) {
+    if(!match_mode)return;
+    if(yaw_counts)turns++;
+    if(queued_weapon>=0)weapon_selections++;
+    yaw_counts=0;queued_weapon=-1;
 }
 int DoomInputRequestWeapon(unsigned slot) {
     if(!enabled || !gameplay || suspended || slot>=7)return 0;
     queued_weapon=(int)slot;weapon_requests++;return 1;
 }
 int DoomInputRequestJump(void) {
-    if(!enabled || !jump_enabled || !gameplay || suspended)return 0;
+    if(match_mode || !enabled || !jump_enabled || !gameplay || suspended)return 0;
     jump_queued=1;return 1;
 }
 int DoomInputRequestCrouch(int held) {
-    if(!enabled || !crouch_enabled || !gameplay || suspended || MapOpen())return 0;
+    if(match_mode || !enabled || !crouch_enabled || !gameplay || suspended || MapOpen())return 0;
     crouch_key=held!=0;return 1;
 }
 int DoomInputRequestMapZoom(int steps) {
-    if(!enabled || !gameplay || suspended || !MapOpen())return 0;
+    if(match_mode || !enabled || !gameplay || suspended || !MapOpen())return 0;
     map_wheel=(int)fmax(-16,fmin(16,map_wheel+steps*3));return 1;
 }
 
@@ -412,7 +447,7 @@ uint16_t DoomInputKeyboard(const uint8_t *keys, unsigned player, uint16_t defaul
     if (!enabled || player) return defaults;
     SDL_Window *focus = SDL_GetKeyboardFocus();
     if (!focus || suspended) { CaptureMouse(NULL); queued_weapon = -1;crouch_key=0;map_wheel=0; return 0; }
-    if (!released && gameplay && !DoomNativeMenuActive()) CaptureMouse(focus);
+    if (!DoomNativeMousePort() && !released && gameplay && !DoomNativeMenuActive()) CaptureMouse(focus);
     if (block_keys_next) {
         memcpy(blocked_keys, keys, sizeof(blocked_keys));
         block_keys_next = 0;
@@ -424,7 +459,7 @@ uint16_t DoomInputKeyboard(const uint8_t *keys, unsigned player, uint16_t defaul
     }
     keys = filtered_keys;
     /* Ctrl alone crouches; modified host shortcuts still retain ownership. */
-    crouch_key=crouch_enabled && gameplay && !MapOpen() &&
+    crouch_key=!match_mode && crouch_enabled && gameplay && !MapOpen() &&
         (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]) &&
         !(keys[SDL_SCANCODE_LALT] || keys[SDL_SCANCODE_RALT] ||
           keys[SDL_SCANCODE_L] || keys[SDL_SCANCODE_R]);
@@ -502,6 +537,7 @@ uint16_t DoomInputAuxiliary(unsigned player,uint16_t pad) {
 }
 int DoomInputEvent(const void *opaque) {
     const SDL_Event *event = opaque;
+    if(DoomNativeMouseEvent(opaque))return 1;
     /* Cheats see this event first, so the P in IDCLIP still works. Doom's
      * Start button owns pausing; never pass P to the host pause shortcut. */
     if (event && (event->type == SDL_KEYDOWN || event->type == SDL_KEYUP) &&

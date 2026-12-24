@@ -40,7 +40,15 @@ static unsigned reset_calls, begin_calls, end_calls, draw_calls;
 static bool configured_wide, configured_interpolation;
 static unsigned configured_width, ended_number;
 static float drawn_alpha;
-static SNESModActivationCallback plugin_callbacks[4], reset_callback;
+static SNESModActivationCallback plugin_callbacks[5], reset_callback;
+static bool mirror_enabled, configured_mirror;
+static unsigned mirrored_frames;
+void DoomRendererSetMirror(bool enabled) { configured_mirror=enabled; }
+bool DoomRendererMirrorActive(void) { return configured_mirror; }
+void DoomRendererMirrorWorld(uint8_t *dst,size_t pitch,unsigned width,unsigned scale) {
+    CHECK(dst && pitch>=width*scale*4 && configured_mirror);
+    mirrored_frames++;
+}
 
 int DoomInputLookEnabled(void) { return 0; }
 static bool music_busy;
@@ -64,6 +72,7 @@ int snes_mod_register_presentation_plugin(const char *id,
     else if (!strcmp(id, "doom.presentation.fps")) index = 1;
     else if (!strcmp(id, "doom.presentation.resolution")) index = 2;
     else if (!strcmp(id, "doom.presentation.automap")) index = 3;
+    else if (!strcmp(id, "doom.mirror.world")) index = 4;
     else { CHECK(0 && "unexpected presentation plugin id"); return 0; }
     CHECK(!plugin_callbacks[index]);
     plugin_callbacks[index] = callback;
@@ -79,6 +88,10 @@ int snes_mod_register_reset_callback(SNESModActivationCallback callback) {
 }
 
 int snes_mod_runtime_feature_enabled_c(const char *package, const char *feature) {
+    if (package && !strcmp(package,"doom.mirror")) {
+        CHECK(!strcmp(feature,"mirror-mode"));
+        return mirror_enabled;
+    }
     CHECK(package && !strcmp(package, "doom.presentation"));
     CHECK(feature);
     if (!strcmp(feature, "widescreen")) return wide_enabled;
@@ -214,7 +227,7 @@ static void SetOptions(bool wide, const char *aspect, bool fps, const char *rate
 }
 
 static void settings_tests(void) {
-    CHECK(registered_plugins == 4 && registered_reset == 1);
+    CHECK(registered_plugins == 5 && registered_reset == 1);
     int width, height;
     transparent_enabled=true;plugin_callbacks[3]();
     DoomPresentationPrepare(1920,1080,&width,&height);
@@ -436,7 +449,30 @@ int main(void) {
     DoomPresentationEnd((uint8_t *)music_native,23);
     CHECK(DoomPresentationDraw((uint8_t *)music_output,256*4,(uint8_t *)music_native,256,224,1));
     CHECK(music_output[1234]==0xff654321); /* Bounded: no frozen cutscene. */
-    transition_pending=false;DoomPresentationReset();free(music_native);free(music_output);
+    transition_pending=false;DoomPresentationReset();
+    SetOptions(false,"Fit",false,"60");
+    mirror_enabled=true;plugin_callbacks[4]();DoomPresentationBeforeFrame();
+    CHECK(configured_mirror && DoomPresentationKeepDebt());
+    fake_world=true;mirrored_frames=0;
+    CHECK(DoomPresentationDraw((uint8_t *)music_output,256*4,(uint8_t *)music_native,256,224,1));
+    CHECK(mirrored_frames==1);
+    DoomPresentationSetMultiplayer(1,0);CHECK(!configured_mirror);
+    plugin_callbacks[4]();DoomPresentationBeforeFrame();
+    CHECK(!configured_mirror);
+    CHECK(DoomPresentationDraw((uint8_t *)music_output,256*4,(uint8_t *)music_native,256,224,1));
+    CHECK(mirrored_frames==1);
+    mirror_enabled=false;
+    DoomPresentationSetMultiplayer(1,1);DoomPresentationBeforeFrame();
+    CHECK(configured_mirror && !mirror_enabled);
+    CHECK(DoomPresentationDraw((uint8_t *)music_output,256*4,(uint8_t *)music_native,256,224,1));
+    CHECK(mirrored_frames==2);
+    DoomPresentationSetMultiplayer(1,0);DoomPresentationBeforeFrame();
+    CHECK(!configured_mirror);
+    mirror_enabled=true;
+    DoomPresentationSetMultiplayer(0,0);DoomPresentationBeforeFrame();
+    CHECK(configured_mirror && mirror_enabled);
+    mirror_enabled=false;DoomPresentationBeforeFrame();CHECK(!configured_mirror);
+    free(music_native);free(music_output);
     free(music_reference);expected_field=NULL;
     puts("Doom presentation: mod queries, startup/resize policy, and guarded fallback passed");
     return 0;

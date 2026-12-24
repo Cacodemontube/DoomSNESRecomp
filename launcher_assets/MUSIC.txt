@@ -1,0 +1,12 @@
+Launcher music: Dread
+Source: dread.xm
+Artist metadata: Lars de Wilde
+
+dread.xm is decoded in real time by the bundled XM player.
+The tracker's B06 command returns to order 6 after order 13.
+The intro plays once;the repeating section is 51.2 seconds at the authored tempo.
+Playback retains the launcher's fade-in and saved music switch.
+Bidirectional sample loops retain their authored ping-pong mode in both directions.
+See PLAYER-LICENSE.txt for the decoder license.
+
+The music switch controls dread.xm. Launcher sounds is a separate saved setting for menu and launch effects, including GOOD. Game audio has its own volume.

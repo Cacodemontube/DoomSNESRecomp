@@ -25,6 +25,12 @@ int DoomInputRequestWeapon(unsigned slot);
 int DoomInputRequestJump(void);
 int DoomInputRequestCrouch(int held);
 int DoomInputRequestMapZoom(int steps);
+typedef struct DoomInputMatchCommand {int16_t yaw;uint8_t weapon,modern;} DoomInputMatchCommand;
+/* External worlds sample requests instead of mutating the live GSU. Peek
+ * retains relative motion/selection until a NEW input is committed. */
+void DoomInputSetMatchMode(int active);
+void DoomInputPeekMatchCommand(DoomInputMatchCommand *);
+void DoomInputCommitMatchCommand(void);
 /* Host input state must rewind along with the guest during run-ahead. */
 size_t DoomInputRollbackBound(void);
 size_t DoomInputRollbackSave(void *data,size_t capacity);

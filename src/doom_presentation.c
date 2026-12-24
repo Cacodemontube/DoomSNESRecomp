@@ -1,3 +1,4 @@
+#include "doom_native_upscale.h"
 #include "doom_presentation.h"
 #include "doom_renderer.h"
 #include "doom_rotations.h"
@@ -21,6 +22,7 @@ static DoomVideoSettings settings;
 static DoomViewport viewport = {256, 0, 4.0 / 3.0};
 static uint8_t resolution_base[DOOM_MAX_WIDTH * DOOM_HEIGHT * 4];
 static bool transparent_map;
+static bool mirror_requested, multiplayer, multiplayer_mirror;
 static uint8_t music_field[DOOM_STOCK_WIDTH * DOOM_HEIGHT * 4];
 static uint8_t music_picture[DOOM_MAX_WIDTH * 4 * DOOM_HEIGHT * 4 * 4];
 static bool music_field_valid, music_picture_valid;
@@ -35,6 +37,7 @@ static unsigned presentation_field, transition_field, transition_width, transiti
 static void ReadSettings(void) {
     char value[32];
     DoomVideoDefaults(&settings);
+    mirror_requested=snes_mod_runtime_feature_enabled_c("doom.mirror","mirror-mode")!=0;
     transparent_map=snes_mod_runtime_feature_enabled_c("doom.presentation","transparent-automap")!=0;
     settings.widescreen = snes_mod_runtime_feature_enabled_c(
         "doom.presentation", "widescreen") != 0;
@@ -59,6 +62,7 @@ SNES_MOD_CONSTRUCTOR(RegisterDoomPresentation) {
     snes_mod_register_presentation_plugin("doom.presentation.fps", ReadSettings);
     snes_mod_register_presentation_plugin("doom.presentation.resolution", ReadSettings);
     snes_mod_register_presentation_plugin("doom.presentation.automap", ReadSettings);
+    snes_mod_register_presentation_plugin("doom.mirror.world", ReadSettings);
     snes_mod_register_reset_callback(ReadSettings);
 }
 
@@ -68,7 +72,22 @@ void DoomPresentationReset(void) {
     DoomRendererReset();
 }
 
+void DoomPresentationSetMultiplayer(int active,int local_mirror) {
+    /* A native XBAND view can be reflected locally. Other netplay, voting
+     * and loading supply no local projection and keep their original UI. */
+    bool next=active && local_mirror;
+    if (multiplayer != (active != 0) || multiplayer_mirror != next) {
+        multiplayer = active != 0;
+        multiplayer_mirror=next;
+        transition_valid = music_picture_valid = false;
+        if (multiplayer) DoomRendererSetMirror(next);
+    }
+}
+
 static void ConfigureRenderer(void) {
+    bool mirror = multiplayer ? multiplayer_mirror : mirror_requested;
+    if (mirror != DoomRendererMirrorActive()) transition_valid = music_picture_valid = false;
+    DoomRendererSetMirror(mirror);
     DoomRendererSetLook(DoomInputLookEnabled(), DoomInputPitch());
     DoomRendererSetTransparentMap(transparent_map);
     DoomRendererSetResolution(settings.resolution_enabled ? settings.resolution_scale : 1);
@@ -116,7 +135,7 @@ void DoomPresentationEnd(const uint8_t *field, unsigned number) {
         DoomRendererGetStats(&stats);
         fprintf(stderr, "[doom-render] field=%u supported=%d captured=%llu "
                 "passes=%llu cached=%llu failures=%llu interval=%u "
-                "weapon_updates=%llu weapon_interpolated=%llu weapon_offset=%d,%d weapon_tiles=%u weapon_fallbacks=%llu weapon_translucent=%d resolution=%u segments=%u "
+                "weapon_updates=%llu weapon_interpolated=%llu weapon_offset=%d,%d weapon_tiles=%u weapon_fallbacks=%llu weapon_translucent=%d resolution=%u segments=%u rotations=%d "
                 "async_accepted=%llu async_stale=%llu async_reused=%llu\n",
                 number, stats.supported, (unsigned long long)stats.captures,
                 (unsigned long long)stats.camera_passes,
@@ -126,7 +145,7 @@ void DoomPresentationEnd(const uint8_t *field, unsigned number) {
                 (unsigned long long)stats.weapon_interpolated_presentations,
                 stats.weapon_offset_x, stats.weapon_offset_y,
                 stats.weapon_tiles, (unsigned long long)stats.weapon_layout_fallbacks,
-                stats.weapon_translucent, stats.resolution_scale, stats.resolution_segments,
+                stats.weapon_translucent, stats.resolution_scale, stats.resolution_segments,DoomRotationsEnabled(),
                 (unsigned long long)stats.async_accepted,(unsigned long long)stats.async_stale,
                 (unsigned long long)stats.async_reused);
     }
@@ -145,6 +164,9 @@ int DoomPresentationDraw(uint8_t *dst, size_t pitch, const uint8_t *field,
     bool music_busy=DoomMusicBusy() && music_field_valid;
     if(music_busy && music_picture_valid && music_width==(unsigned)width && music_height==(unsigned)height) {
         for(int y=0;y<height;y++)memcpy(dst+y*pitch,music_picture+(size_t)y*width*4,(size_t)width*4);
+#ifdef DOOM_DIAGNOSTIC_BUILD
+        DoomDiagnosticPicture(dst,pitch,width,height,presentation_field);
+#endif
         return 1;
     }
     if(music_busy)field=music_field;
@@ -163,21 +185,17 @@ int DoomPresentationDraw(uint8_t *dst, size_t pitch, const uint8_t *field,
     float weight = (float)DoomPresentationAlpha(&settings, alpha);
     DoomRendererRememberHud(field);
     bool tilted = DoomInputLookEnabled() && DoomRendererLookOffset() != 0;
-    bool world = (settings.widescreen || settings.fps_enabled || settings.resolution_enabled || DoomRotationsEnabled() || tilted || DoomRendererAutomapOverlay()) &&
+    bool mirror = DoomRendererMirrorActive();
+    bool world = (settings.widescreen || settings.fps_enabled || settings.resolution_enabled || DoomRotationsEnabled() || tilted || mirror || DoomRendererAutomapOverlay()) &&
         DoomRendererDraw(g_ppu, dst, pitch, (unsigned)width, (unsigned)height, weight);
     if (scale == 1) {
         if (world && tilted && !settings.widescreen) DoomRendererDrawResolution(dst, pitch, width, 1);
-        if (!world || DoomInputLookEnabled()) DoomRendererDrawWeapon(g_ppu, dst, pitch, width, height, weight, world);
+        if (world && mirror) DoomRendererMirrorWorld(dst, pitch, width, 1);
+        if (!world || DoomInputLookEnabled() || mirror) DoomRendererDrawWeapon(g_ppu, dst, pitch, width, height, weight, world);
     } else {
-        for (int y = 0; y < height; y++) {
-            uint32_t *row = (uint32_t *)(output + (size_t)y * scale * output_pitch);
-            const uint32_t *source = (const uint32_t *)(dst + (size_t)y * pitch);
-            for (int x = 0; x < width; x++)
-                for(unsigned sx=0;sx<scale;sx++)row[x*scale+sx]=source[x];
-            for(unsigned sy=1;sy<scale;sy++)
-                memcpy((uint8_t *)row+sy*output_pitch,row,(size_t)width*scale*4);
-        }
+        UpscaleNativeFrame(output,output_pitch,dst,pitch,(unsigned)width,(unsigned)height,scale);
         if (world) DoomRendererDrawResolution(output, output_pitch, width, scale);
+        if (world && mirror) DoomRendererMirrorWorld(output, output_pitch, width, scale);
         DoomRendererDrawWeapon(g_ppu, output, output_pitch, width * scale, height * scale, weight, world);
     }
     if(world)DoomRendererDrawMessages(output,output_pitch,width,scale);
@@ -209,6 +227,9 @@ int DoomPresentationDraw(uint8_t *dst, size_t pitch, const uint8_t *field,
             memcpy(music_picture+(size_t)y*music_width*4,output+y*output_pitch,music_width*4);
         music_picture_valid=true;
     }
+#ifdef DOOM_DIAGNOSTIC_BUILD
+    DoomDiagnosticPicture(output,output_pitch,width*scale,height*scale,presentation_field);
+#endif
     return 1;
 }
 int DoomPresentationMapPointer(double x,double y,int window_w,int window_h,
@@ -234,7 +255,7 @@ int DoomPresentationKeepDebt(void) {
     /* A native menu is stationary. Discard old render debt so its newly
      * uploaded text reaches the screen immediately on slow machines. */
     if(DoomNativeMenuActive())return 0;
-    return settings.widescreen || settings.fps_enabled || settings.resolution_enabled || transparent_map || DoomRotationsEnabled() || DoomInputLookEnabled();
+    return settings.widescreen || settings.fps_enabled || settings.resolution_enabled || transparent_map || DoomRotationsEnabled() || DoomInputLookEnabled() || DoomRendererMirrorActive();
 }
 
 int DoomPresentationWindowWidth(int width) {

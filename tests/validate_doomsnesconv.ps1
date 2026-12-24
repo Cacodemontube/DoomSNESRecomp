@@ -62,7 +62,7 @@ dump walk-ending
 '@
     Require ((Level 'walk-ending')-eq 27) 'Converted PC secret walk exit did not reach native ending without Use'
     # Export a full two-level sidecar with the same public converter entry point.
-    $p=Start-Process -FilePath "$build/DoomSNESconv.exe" -ArgumentList @('--convert',('"'+$root+'/'+$Rom+'"'),('"'+$evidence+'/converter-fixture.wad"'),('"'+$evidence+'/native-multi.sfc"'),'--merge') -WindowStyle Hidden -Wait -PassThru
+    $p=Start-Process -FilePath "$root/../DoomSNESTools/build/DoomSNESconv.exe" -ArgumentList @('--convert',('"'+$root+'/'+$Rom+'"'),('"'+$evidence+'/converter-fixture.wad"'),('"'+$evidence+'/native-multi.sfc"'),'--merge') -WindowStyle Hidden -Wait -PassThru
     Require (!$p.ExitCode) 'Two-level conversion failed'
     Run-Campaign 'multi' "$evidence/native-multi.dse" @'
 press up 150
@@ -87,3 +87,4 @@ dump multi-ending
     'PASS: converted level boots; .sfc companion selection works; use exit reaches actual episode 3 ending; PC secret walk exit replacement reaches ending without Use; two selected levels run in order and finish; larger-slot alias checked when present.' | Set-Content "$evidence/native-runtime-results.txt"
     Get-Content "$evidence/native-runtime-results.txt"
 } finally {foreach($key in $previous.Keys){[Environment]::SetEnvironmentVariable($key,$previous[$key],'Process')}}
+

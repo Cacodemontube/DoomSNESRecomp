@@ -1,0 +1,486 @@
+diff --git a/include/recomp_net/lan_direct.h b/include/recomp_net/lan_direct.h
+index c25ab05..2c1d850 100644
+--- a/include/recomp_net/lan_direct.h
++++ b/include/recomp_net/lan_direct.h
+@@ -32,6 +32,19 @@ enum {
+ 
+ typedef struct RNetLanDirectHost RNetLanDirectHost;
+ typedef struct RNetLanDirectGuest RNetLanDirectGuest;
++/* Bounded title-owned waiting-room state. The latest update replaces the
++ * prior one; title protocols must retry/ack and reject stale rounds. Only the
++ * seated peer can deliver it. Not chat and never sent to an online service. */
++int rnet_lan_direct_host_send_title(RNetLanDirectHost *,const char *);
++int rnet_lan_direct_guest_send_title(RNetLanDirectGuest *,const char *);
++int rnet_lan_direct_host_take_title(RNetLanDirectHost *,char *,size_t);
++int rnet_lan_direct_guest_take_title(RNetLanDirectGuest *,char *,size_t);
++/* An opt-in title can keep the seated endpoint through the game. The
++ * title becomes the sole reader. Match reads dispatch chat to the same
++ * queues as the waiting room and return only the peer's binary data. */
++int rnet_lan_direct_seated(RNetLanDirectHost *,RNetLanDirectGuest *);
++int rnet_lan_direct_match_send(RNetLanDirectHost *,RNetLanDirectGuest *,const void *,size_t);
++int rnet_lan_direct_match_receive(RNetLanDirectHost *,RNetLanDirectGuest *,const RNetLanLobby *,void *,size_t);
+ 
+ /* ---- lobby chat ----------------------------------------------------------
+  *
+diff --git a/include/recomp_net/lan_lobby.h b/include/recomp_net/lan_lobby.h
+index 62f6b3a..b9068fe 100644
+--- a/include/recomp_net/lan_lobby.h
++++ b/include/recomp_net/lan_lobby.h
+@@ -20,7 +20,7 @@ extern "C" {
+ #define RNET_LAN_LOBBY_ENDPOINT_MAX   64
+ #define RNET_LAN_LOBBY_PLAYER_MAX     64
+ #define RNET_LAN_LOBBY_PASSWORD_MAX   64
+-#define RNET_LAN_LOBBY_MOD_SET_MAX    512
++#define RNET_LAN_LOBBY_MOD_SET_MAX    1024
+ #define RNET_LAN_LOBBY_HAS_MOD_SET    1
+ 
+ typedef struct RNetLanLobby {
+@@ -53,6 +53,9 @@ typedef struct RNetLanLobby {
+      * No local paths or resource bytes. Empty means an older host / vanilla.
+      * Optional trailing field on registry, JOIN_OK, CAPS and START. */
+     char mod_set[RNET_LAN_LOBBY_MOD_SET_MAX];
++    /* Optional title-owned per-start data, delivered with START. Not an
++     * account credential; LAN discovery/control packets are unencrypted. */
++    char launch_data[128];
+ } RNetLanLobby;
+ 
+ enum {
+diff --git a/include/recomp_net/lobby_client.h b/include/recomp_net/lobby_client.h
+index 8415183..fa2bb57 100644
+--- a/include/recomp_net/lobby_client.h
++++ b/include/recomp_net/lobby_client.h
+@@ -151,6 +151,7 @@ typedef struct RNetLobbyMember {
+  * runtime's own types: the lobby transports package identity and knows nothing
+  * about what a package contains. */
+ #define RNET_LOBBY_MAX_MODS      16
++#define RNET_LOBBY_MOD_SET_MAX 1024
+ #define RNET_LOBBY_MOD_ID_LEN    96
+ #define RNET_LOBBY_MOD_VER_LEN   32
+ #define RNET_LOBBY_MOD_NAME_LEN  64
+@@ -267,7 +268,7 @@ typedef struct RNetLobbyMatchCaps {
+      *
+      * Carried so a guest can match the host BEFORE launching rather than
+      * discovering the difference from a refused match. */
+-    char mod_set[512];
++    char mod_set[RNET_LOBBY_MOD_SET_MAX];
+     /* Which packages this match's AUTHORITY grants the presentation-only
+      * exemption to: ';'-separated `id@version` or `id@version#sha256`.
+      *
+diff --git a/src/ice/rnet_ice_agent.c b/src/ice/rnet_ice_agent.c
+index 03c57aa..7a6e243 100644
+--- a/src/ice/rnet_ice_agent.c
++++ b/src/ice/rnet_ice_agent.c
+@@ -406,6 +406,21 @@ static int ice_create_juice(RNetIceAgent *a)
+     jcfg.user_ptr = a;
+ 
+     a->agent = juice_create(&jcfg);
++#ifdef JUICE_HAS_RELAY_ONLY
++    if (a->agent && a->force_relay && juice_set_relay_only(a->agent, 1) != JUICE_ERR_SUCCESS)
++    {
++        juice_destroy(a->agent);
++        a->agent = NULL;
++    }
++#else
++    /* A signaled-candidate filter is not a relay-only transport policy. */
++    if (a->agent && a->force_relay)
++    {
++        fprintf(stderr, "rnet_ice: this libjuice build cannot enforce relay-only transport\n");
++        juice_destroy(a->agent);
++        a->agent = NULL;
++    }
++#endif
+     return a->agent != NULL ? 0 : -1;
+ }
+ 
+@@ -470,8 +485,8 @@ RNetIceAgent *rnet_ice_agent_create(const RNetIceConfig *cfg, RNetIceSignalEmitF
+         else
+         {
+             fprintf(stderr,
+-                    "rnet_ice: force_relay — strip non-relay from SDP/trickle "
+-                    "(no STUN/srflx; libjuice may still gather local host)\n");
++                    "rnet_ice: relay-only pair policy enabled; "
++                    "non-relay SDP/trickle filtered\n");
+         }
+     }
+     return a;
+diff --git a/src/lobby/rnet_lan_direct.c b/src/lobby/rnet_lan_direct.c
+index 25e81b4..0c1e9a5 100644
+--- a/src/lobby/rnet_lan_direct.c
++++ b/src/lobby/rnet_lan_direct.c
+@@ -5,6 +5,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#ifndef _WIN32
++#include <errno.h>
++#endif
+ 
+ #define RNET_DJ_MAGIC "RNETDJ1"
+ #define RNET_DJ_MAX_PKT 2048
+@@ -19,6 +22,7 @@ struct RNetLanChatQueue {
+ };
+ 
+ struct RNetLanDirectHost {
++    char title_data[128];int title_pending;
+     rnet_socket sock;
+     struct sockaddr_in guest;
+     int guest_known;
+@@ -28,6 +32,7 @@ struct RNetLanDirectHost {
+ };
+ 
+ struct RNetLanDirectGuest {
++    char title_data[128];int title_pending;
+     rnet_socket sock;
+     struct sockaddr_in host;
+     char host_hostport[64];
+@@ -65,6 +70,11 @@ static void chat_queue_push(struct RNetLanChatQueue *q, const char *player_id,
+     snprintf(m->from, sizeof(m->from), "%s", from ? from : "");
+     snprintf(m->text, sizeof(m->text), "%s", text);
+ }
++static int title_valid(const char *text) {
++    if(!text || !*text)return 0;
++    unsigned n=0;for(;n<128 && text[n];n++)if((unsigned char)text[n]<32 || (unsigned char)text[n]>126)return 0;
++    return n<128;
++}
+ 
+ static int chat_queue_take(struct RNetLanChatQueue *q, RNetLanChatLine *out)
+ {
+@@ -379,7 +389,8 @@ static int build_start(char *buf, size_t cap, const RNetLanLobby *room)
+         !append_line(buf, cap, &o, pred_line) ||
+         !append_line(buf, cap, &o, session_line) ||
+         !append_line(buf, cap, &o, variant_line) ||
+-        !append_line(buf, cap, &o, room ? room->mod_set : ""))
++        !append_line(buf, cap, &o, room ? room->mod_set : "") ||
++        !append_line(buf, cap, &o, room ? room->launch_data : ""))
+         return RNET_LAN_DIRECT_ERR_ARGUMENT;
+     return RNET_LAN_DIRECT_OK;
+ }
+@@ -525,6 +536,124 @@ int rnet_lan_direct_host_ping(RNetLanDirectHost *host)
+         return RNET_LAN_DIRECT_ERR_ARGUMENT;
+     return send_text(host->sock, &host->guest, buf);
+ }
++int rnet_lan_direct_host_send_title(RNetLanDirectHost *host,const char *text) {
++    if(!host || !host->guest_known || !title_valid(text))return RNET_LAN_DIRECT_ERR_ARGUMENT;
++    char packet[160];snprintf(packet,sizeof(packet),"RNETDJ1\nTITLE\n%s\n",text);return send_text(host->sock,&host->guest,packet);
++}
++int rnet_lan_direct_guest_send_title(RNetLanDirectGuest *guest,const char *text) {
++    if(!guest || guest->joining || !title_valid(text))return RNET_LAN_DIRECT_ERR_ARGUMENT;
++    char packet[160];snprintf(packet,sizeof(packet),"RNETDJ1\nTITLE\n%s\n",text);return send_text(guest->sock,&guest->host,packet);
++}
++static int title_take(const char *data,int *pending,char *out,size_t capacity) {
++    if(!*pending || !out || capacity<=strlen(data))return 0;
++    memcpy(out,data,strlen(data)+1);*pending=0;return 1;
++}
++int rnet_lan_direct_host_take_title(RNetLanDirectHost *host,char *out,size_t capacity){return host?title_take(host->title_data,&host->title_pending,out,capacity):0;}
++int rnet_lan_direct_guest_take_title(RNetLanDirectGuest *guest,char *out,size_t capacity){return guest?title_take(guest->title_data,&guest->title_pending,out,capacity):0;}
++
++static void host_chat(RNetLanDirectHost *host,const RNetLanLobby *room,
++                      struct sockaddr_in src,char *cursor)
++{
++    /* The guest says what it said; the HOST says who said it. A
++     * sender-supplied name could be anybody's, and the seat table is
++     * the only thing that actually knows. */
++    const char *player_id = next_line(&cursor);
++    const char *raw = next_line(&cursor);
++    char text[RNET_LAN_CHAT_TEXT_LEN];
++    char reply[RNET_DJ_MAX_PKT];
++    const char *from;
++    chat_sanitize(raw, text, sizeof(text));
++    if (!text[0])
++        return;
++    /* Only from the seated guest: an unseated sender is not in this
++     * room and has no seat name to speak under. */
++    if (!host->guest_known ||
++        src.sin_addr.s_addr != host->guest.sin_addr.s_addr ||
++        src.sin_port != host->guest.sin_port)
++        return;
++    from = room->joiner_name[0] ? room->joiner_name : "Player";
++    chat_queue_push(&host->chat, player_id, from, text);
++    /* Echoed back to the sender too -- that echo is the copy the
++     * guest keeps, which is what puts both logs in one order. */
++    if (build_chat(reply, sizeof(reply), player_id, from, text) == 0)
++        (void)send_text(host->sock, &host->guest, reply);
++}
++
++static void guest_chat(RNetLanDirectGuest *guest,struct sockaddr_in src,char *cursor)
++{
++    /* Only from the host: it is the authority for what was said and by
++     * whom, and a line from anywhere else is not part of this room. */
++    const char *player_id = next_line(&cursor);
++    const char *from = next_line(&cursor);
++    const char *raw = next_line(&cursor);
++    char text[RNET_LAN_CHAT_TEXT_LEN];
++    if (src.sin_addr.s_addr != guest->host.sin_addr.s_addr ||
++        src.sin_port != guest->host.sin_port)
++        return;
++    chat_sanitize(raw, text, sizeof(text));
++    chat_queue_push(&guest->chat, player_id, from, text);
++}
++
++int rnet_lan_direct_seated(RNetLanDirectHost *host,RNetLanDirectGuest *guest)
++{
++    if (host) return !guest && host->guest_known && rnet_os_socket_valid(host->sock);
++    return guest && !guest->joining && !guest->join_failed && rnet_os_socket_valid(guest->sock);
++}
++
++/* Retain a single UDP reader and the exact seated peer. The game's own
++ * protocol still authenticates every binary packet. Never parse new joins,
++ * seat changes or a second START while the match owns this endpoint. */
++static int match_transient(int receive)
++{
++    int e=rnet_os_last_error();
++#ifdef _WIN32
++    return e==WSAEWOULDBLOCK || e==WSAENOBUFS ||
++        (receive && (e==WSAEMSGSIZE || e==WSAECONNRESET));
++#else
++    return e==EAGAIN || e==EWOULDBLOCK || e==EINTR || e==ENOBUFS ||
++        (receive && e==ECONNREFUSED);
++#endif
++}
++
++int rnet_lan_direct_match_send(RNetLanDirectHost *host,RNetLanDirectGuest *guest,
++                               const void *packet,size_t size)
++{
++    int n;
++    if (!packet || !size || size>RNET_DJ_MAX_PKT || !rnet_lan_direct_seated(host,guest)) return -1;
++    n=rnet_os_sendto(host?host->sock:guest->sock,packet,size,host?&host->guest:&guest->host);
++    return n==(int)size || (n<0 && match_transient(0)) ? 0 : -1;
++}
++
++int rnet_lan_direct_match_receive(RNetLanDirectHost *host,RNetLanDirectGuest *guest,
++                                  const RNetLanLobby *room,void *out,size_t capacity)
++{
++    char packet[RNET_DJ_MAX_PKT+1];
++    const struct sockaddr_in *peer;
++    int i;
++    if (!room || !out || !capacity || !rnet_lan_direct_seated(host,guest)) return -1;
++    peer=host?&host->guest:&guest->host;
++    for (i=0;i<32;++i) {
++        struct sockaddr_in src;
++        int blocked=0;
++        int n=rnet_os_recvfrom(host?host->sock:guest->sock,packet,sizeof(packet)-1,&src,&blocked);
++        if (n<0) return blocked || match_transient(1) ? 0 : -1;
++        if (!n || src.sin_family!=peer->sin_family || src.sin_port!=peer->sin_port ||
++            src.sin_addr.s_addr!=peer->sin_addr.s_addr) continue;
++        if (n>=(int)sizeof(RNET_DJ_MAGIC) && !memcmp(packet,RNET_DJ_MAGIC "\n",sizeof(RNET_DJ_MAGIC))) {
++            char *cursor=packet+sizeof(RNET_DJ_MAGIC);
++            const char *op;
++            packet[n]=0;
++            op=next_line(&cursor);
++            if (op && host && !strcmp(op,"CHATREQ")) host_chat(host,room,src,cursor);
++            if (op && guest && !strcmp(op,"CHAT")) guest_chat(guest,src,cursor);
++            continue;
++        }
++        if ((size_t)n>capacity) continue;
++        memcpy(out,packet,(size_t)n);
++        return n;
++    }
++    return 0;
++}
+ 
+ int rnet_lan_direct_host_pump(RNetLanDirectHost *host, RNetLanLobby *room,
+                               int *out_rtt_ms)
+@@ -557,6 +686,13 @@ int rnet_lan_direct_host_pump(RNetLanDirectHost *host, RNetLanLobby *room,
+         op = next_line(&cursor);
+         if (!magic || strcmp(magic, RNET_DJ_MAGIC) != 0 || !op)
+             continue;
++        if(!strcmp(op,"TITLE")) {
++            const char *data=next_line(&cursor);
++            if(host->guest_known && src.sin_addr.s_addr==host->guest.sin_addr.s_addr && src.sin_port==host->guest.sin_port && title_valid(data)) {
++                snprintf(host->title_data,sizeof(host->title_data),"%s",data);host->title_pending=1;
++            }
++            continue;
++        }
+ 
+         if (strcmp(op, "PING") == 0) {
+             const char *ts = next_line(&cursor);
+@@ -632,29 +768,7 @@ int rnet_lan_direct_host_pump(RNetLanDirectHost *host, RNetLanLobby *room,
+                 continue;
+             host->swap_req_pending = 1;
+         } else if (strcmp(op, "CHATREQ") == 0) {
+-            /* The guest says what it said; the HOST says who said it. A
+-             * sender-supplied name could be anybody's, and the seat table is
+-             * the only thing that actually knows. */
+-            const char *player_id = next_line(&cursor);
+-            const char *raw = next_line(&cursor);
+-            char text[RNET_LAN_CHAT_TEXT_LEN];
+-            char reply[RNET_DJ_MAX_PKT];
+-            const char *from;
+-            chat_sanitize(raw, text, sizeof(text));
+-            if (!text[0])
+-                continue;
+-            /* Only from the seated guest: an unseated sender is not in this
+-             * room and has no seat name to speak under. */
+-            if (!host->guest_known ||
+-                src.sin_addr.s_addr != host->guest.sin_addr.s_addr ||
+-                src.sin_port != host->guest.sin_port)
+-                continue;
+-            from = room->joiner_name[0] ? room->joiner_name : "Player";
+-            chat_queue_push(&host->chat, player_id, from, text);
+-            /* Echoed back to the sender too -- that echo is the copy the
+-             * guest keeps, which is what puts both logs in one order. */
+-            if (build_chat(reply, sizeof(reply), player_id, from, text) == 0)
+-                (void)send_text(host->sock, &host->guest, reply);
++            host_chat(host,room,src,cursor);
+         } else if (strcmp(op, "LEAVE") == 0) {
+             /* Only the seated guest can give its seat up -- the same rule as
+              * SWAPREQ and CHATREQ. An unseated sender (a guest whose re-join
+@@ -1003,6 +1117,13 @@ int rnet_lan_direct_guest_pump(RNetLanDirectGuest *guest, RNetLanLobby *room,
+     op = next_line(&cursor);
+     if (!magic || strcmp(magic, RNET_DJ_MAGIC) != 0 || !op)
+         return 0;
++    if(!strcmp(op,"TITLE")) {
++        const char *data=next_line(&cursor);
++        if(src.sin_addr.s_addr==guest->host.sin_addr.s_addr && src.sin_port==guest->host.sin_port && title_valid(data)) {
++            snprintf(guest->title_data,sizeof(guest->title_data),"%s",data);guest->title_pending=1;
++        }
++        return 0;
++    }
+     if (strcmp(op, "PING") == 0) {
+         const char *ts = next_line(&cursor);
+         char reply[RNET_DJ_MAX_PKT];
+@@ -1045,27 +1166,21 @@ int rnet_lan_direct_guest_pump(RNetLanDirectGuest *guest, RNetLanLobby *room,
+         return 0;
+     }
+     if (strcmp(op, "CHAT") == 0) {
+-        /* Only from the host: it is the authority for what was said and by
+-         * whom, and a line from anywhere else is not part of this room. */
+-        const char *player_id = next_line(&cursor);
+-        const char *from = next_line(&cursor);
+-        const char *raw = next_line(&cursor);
+-        char text[RNET_LAN_CHAT_TEXT_LEN];
+-        if (src.sin_addr.s_addr != guest->host.sin_addr.s_addr ||
+-            src.sin_port != guest->host.sin_port)
+-            return 0;
+-        chat_sanitize(raw, text, sizeof(text));
+-        chat_queue_push(&guest->chat, player_id, from, text);
++        guest_chat(guest,src,cursor);
+         return 0;
+     }
+     if (strcmp(op, "START") == 0) {
++        if (src.sin_addr.s_addr != guest->host.sin_addr.s_addr || src.sin_port != guest->host.sin_port)
++            return 0;
+         const char *delay_line = next_line(&cursor);
+         const char *rollback_line = next_line(&cursor);
+         const char *pred_line = next_line(&cursor);
+         const char *session_line = next_line(&cursor);
+         const char *variant_line = next_line(&cursor);
+         const char *mod_set = next_line(&cursor);
++        const char *launch_data = next_line(&cursor);
+         if (room) {
++            snprintf(room->launch_data, sizeof(room->launch_data), "%s", launch_data ? launch_data : "");
+             snprintf(room->mod_set, sizeof(room->mod_set), "%s", mod_set ? mod_set : "");
+             room->started = 1;
+             room->session_variant = variant_line ? (int)strtol(variant_line, NULL, 10) : 0;
+diff --git a/src/lobby/rnet_lan_lobby.c b/src/lobby/rnet_lan_lobby.c
+index 9e6d210..82542b0 100644
+--- a/src/lobby/rnet_lan_lobby.c
++++ b/src/lobby/rnet_lan_lobby.c
+@@ -104,6 +104,8 @@ static int write_lobby(const char *path, const RNetLanLobby *lobby)
+         ok = fprintf(file, "%d\n", lobby->session_variant) > 0;
+     if (ok)
+         write_field(file, lobby->mod_set);
++    if (ok)
++        write_field(file, lobby->launch_data);
+     if (fclose(file) != 0)
+     {
+         ok = 0;
+@@ -200,6 +202,7 @@ int rnet_lan_lobby_read(const char *path, const char *expected_game,
+         if (read_field(file, session_line, sizeof(session_line)))
+             lobby.session_variant = (int)strtol(session_line, NULL, 10);
+         (void)read_field(file, lobby.mod_set, sizeof(lobby.mod_set));
++        (void)read_field(file, lobby.launch_data, sizeof(lobby.launch_data));
+     }
+     fclose(file);
+     if (strcmp(magic, "RNET_LAN_LOBBY_1") != 0 &&
+diff --git a/tests/lan_chat_test.c b/tests/lan_chat_test.c
+index e435a29..600f688 100644
+--- a/tests/lan_chat_test.c
++++ b/tests/lan_chat_test.c
+@@ -186,6 +186,54 @@ int main(void)
+     ck(!rnet_lan_direct_host_take_chat(host, &line),
+        "an empty queue reports empty");
+ 
++    /* A title which keeps the seated sockets must have just one reader.
++     * Interleave both directions of chat with binary game packets. */
++    settle(host, guest, &hroom, &groom);
++    while (rnet_lan_direct_guest_take_chat(guest, &line)) { }
++    {
++        const unsigned char uplink[] = { 0x00, 0x71, 0, 0xff, 0x0a };
++        const unsigned char downlink[] = { 0x37, 0x50, 0xfe, 0x0a, 0 };
++        unsigned char game[128];
++        int i, up = 0, down = 0;
++        ck(rnet_lan_direct_seated(host, NULL) && rnet_lan_direct_seated(NULL, guest),
++           "both match endpoints retain their seats");
++        ck(!rnet_lan_direct_seated(host, guest) && !rnet_lan_direct_seated(NULL, NULL),
++           "one endpoint per player");
++        ck(rnet_lan_direct_guest_send_chat(guest, "guestid", "moving") == RNET_LAN_DIRECT_OK,
++           "guest chats during the match");
++        ck(rnet_lan_direct_match_send(NULL, guest, uplink, sizeof(uplink)) == 0,
++           "guest sends a game packet");
++        ck(rnet_lan_direct_host_send_chat(host, "hostid", "Hostess", "ready") == RNET_LAN_DIRECT_OK,
++           "host chats during the match");
++        ck(rnet_lan_direct_match_send(host, NULL, downlink, sizeof(downlink)) == 0,
++           "host sends a game packet");
++        for (i = 0; i < 200; ++i) {
++            int n = rnet_lan_direct_match_receive(host, NULL, &hroom, game, sizeof(game));
++            if (n != 0) {
++                ck(n == (int)sizeof(uplink) && memcmp(game, uplink, sizeof(uplink)) == 0,
++                   "only the guest game packet reaches the host simulation");
++                ++up;
++            }
++            n = rnet_lan_direct_match_receive(NULL, guest, &groom, game, sizeof(game));
++            if (n != 0) {
++                ck(n == (int)sizeof(downlink) && memcmp(game, downlink, sizeof(downlink)) == 0,
++                   "only the host game packet reaches the guest simulation");
++                ++down;
++            }
++        }
++        ck(up == 1 && down == 1, "both gameplay packets arrive exactly once");
++        ck(rnet_lan_direct_host_take_chat(host, &line) && !strcmp(line.text, "ready"),
++           "host keeps the sent line");
++        ck(rnet_lan_direct_host_take_chat(host, &line) && !strcmp(line.text, "moving") &&
++           !strcmp(line.from, "Guesty"), "host sees the guest seat name");
++        ck(rnet_lan_direct_guest_take_chat(guest, &line) && !strcmp(line.text, "ready"),
++           "guest receives the host line");
++        ck(rnet_lan_direct_guest_take_chat(guest, &line) && !strcmp(line.text, "moving"),
++           "guest receives exactly one echo");
++        ck(!rnet_lan_direct_host_take_chat(host, &line) &&
++           !rnet_lan_direct_guest_take_chat(guest, &line), "no duplicate messages");
++    }
++
+     rnet_lan_direct_guest_close(&guest);
+     rnet_lan_direct_host_close(&host);
+ 
+diff --git a/tests/lan_rematch_test.c b/tests/lan_rematch_test.c
+index eea8cd8..6af7344 100644
+--- a/tests/lan_rematch_test.c
++++ b/tests/lan_rematch_test.c
+@@ -235,12 +235,14 @@ int main(void)
+     hroom.session_id = 0x7000001u;
+     hroom.session_variant = 42;
+     snprintf(hroom.mod_set, sizeof(hroom.mod_set), "test.view@1/wide aspect=32:9");
++    snprintf(hroom.launch_data, sizeof(hroom.launch_data), "native-test-session-one");
+     ck(rnet_lan_direct_host_notify_start(host, &hroom) == RNET_LAN_DIRECT_OK,
+        "notify_start");
+     ck(guest_event(host, &hroom, guest, &groom) == 1, "the guest hears START");
+     ck(groom.session_id == 0x7000001u, "with the host's session id");
+     ck(groom.session_variant == 42, "START settles the variant even if the last CAPS was lost");
+     ck(!strcmp(groom.mod_set, hroom.mod_set), "START settles mod settings even if CAPS was lost");
++    ck(!strcmp(groom.launch_data,hroom.launch_data), "START carries optional native launch data");
+ 
+     /* --- 3. the soft return: both sockets closed, the guest asks first -- */
+     printf("  rematch: the guest asks before the host listens again\n");
+@@ -270,10 +272,12 @@ int main(void)
+     ck(strcmp(hroom.joiner_name, "Guesty") == 0, "in the freed seat");
+     hroom.started = 1;
+     hroom.session_id = 0x7000002u;
++    snprintf(hroom.launch_data,sizeof(hroom.launch_data),"native-test-session-two");
+     ck(rnet_lan_direct_host_notify_start(host, &hroom) == RNET_LAN_DIRECT_OK,
+        "the rematch START reaches the guest's new socket");
+     ck(guest_event(host, &hroom, guest, &groom) == 1, "heard");
+     ck(groom.session_id == 0x7000002u, "with the rematch's own session id");
++    ck(!strcmp(groom.launch_data,hroom.launch_data),"a rematch replaces native launch data");
+ 
+     rnet_lan_direct_guest_close(&guest);
+     rnet_lan_direct_host_close(&host);

@@ -2,6 +2,7 @@
 #include <array>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -68,11 +69,11 @@ void DoomRotationsNativeOverrides(const uint8_t *original,const uint8_t *modifie
     }
 }
 void DoomRotationsClear(void) { patches.clear();colors_valid=false; }
-bool DoomRotationsImport(const char *wad,const char *directory,char *error,size_t cap) {
-    DoomRotationsClear();
+static bool loadRotations(const char *wad,const char *directory,char *error,size_t cap) {
     if(error && cap)error[0]=0;
     fs::path staging;
     try {
+        require(wad && *wad,"Select DOOM.WAD from Doom or The Ultimate Doom");
         std::ifstream file(fs::u8path(wad),std::ios::binary|std::ios::ate);
         require(bool(file),"Cannot open DOOM.WAD");
         auto length=file.tellg();require(length>=12 && length<=64*1024*1024,"Invalid IWAD size");
@@ -114,6 +115,7 @@ bool DoomRotationsImport(const char *wad,const char *directory,char *error,size_
         }
         for(const auto& f:frames)for(unsigned r=0;r<8;r++)
             require(loaded.count({f.image,r})!=0,"IWAD is missing required enemy/projectile rotations");
+        if(!directory)return true; // Picker validation ends before any writes or renderer changes.
         /* Publish a WAD-specific cache with a rename. Existing exports are
          * verified and reused; no previous cache or player files are deleted. */
         uint64_t fingerprint=14695981039346656037ull;
@@ -121,7 +123,11 @@ bool DoomRotationsImport(const char *wad,const char *directory,char *error,size_
         char cache_name[32];std::snprintf(cache_name,sizeof(cache_name),"%016llx",(unsigned long long)fingerprint);
         /* Mapping revision 2 adds the missing Spiderdemon E directions.
          * Re-export automatically without overwriting earlier caches. */
+#ifdef DOOM_XBAND_EXPERIMENT
+        fs::path destination=fs::u8path(directory)/(std::string("xband-v3-")+cache_name);
+#else
         fs::path destination=fs::u8path(directory)/(std::string("v2-")+cache_name);
+#endif
         exported["PLAYPAL"]={lumps["PLAYPAL"].begin(),lumps["PLAYPAL"].begin()+768};
         if(fs::exists(destination)) {
             for(const auto& lump:exported) {
@@ -130,12 +136,24 @@ bool DoomRotationsImport(const char *wad,const char *directory,char *error,size_
                 require(bytes==lump.second,"Rotation cache is incomplete or modified; rename its folder and retry");
             }
         } else {
-        staging=destination;staging+=".importing";
-        require(!fs::exists(staging),"An unfinished rotation import exists; rename the .importing folder and retry");
-        fs::create_directories(staging);
+        /* Two local test windows may import the same WAD simultaneously.
+         * Claim a private directory atomically; never write into another
+         * process's staging folder or an unfinished older import. */
+        fs::create_directories(fs::u8path(directory));
+        auto nonce=std::chrono::steady_clock::now().time_since_epoch().count();
+        bool claimed=false;
+        for(unsigned attempt=0;attempt<128 && !claimed;attempt++) {
+            staging=destination;staging+=".importing-"+std::to_string(nonce)+"-"+std::to_string(attempt);
+            claimed=fs::create_directory(staging);
+        }
+        require(claimed,"Cannot create private rotation import directory");
         for(const auto& lump:exported)write(staging/(lump.first+".lmp"),lump.second);
-        fs::rename(staging,destination);
-        staging.clear();
+        std::error_code publish_error;
+        fs::rename(staging,destination,publish_error);
+        if(!publish_error)staging.clear();
+        else require(fs::exists(destination),"Cannot publish rotation cache");
+        /* A competing publisher can win the rename. The common readback
+         * below verifies its entire cache before using it or removing ours. */
         }
         /* The renderer consumes the exported cache, through immutable decoded
          * patches. No file IO occurs during simulation or raster work. */
@@ -144,6 +162,12 @@ bool DoomRotationsImport(const char *wad,const char *directory,char *error,size_
             std::ifstream in(destination/(lump.first+".lmp"),std::ios::binary);
             auto& bytes=cached[lump.first];bytes.assign(std::istreambuf_iterator<char>(in),{});
             require(bytes==lump.second,"Cannot read exported rotation cache");
+        }
+        if(!staging.empty()) {
+            /* This folder was exclusively created by this invocation. Never
+             * remove the published cache or a pre-existing staging folder. */
+            std::error_code cleanup_error;fs::remove_all(staging,cleanup_error);
+            staging.clear();
         }
         for(auto& entry:loaded) {
             bool flip=entry.second.view.flip;
@@ -160,6 +184,13 @@ bool DoomRotationsImport(const char *wad,const char *directory,char *error,size_
         if(error && cap)std::snprintf(error,cap,"%s",e.what());
         return false;
     }
+}
+bool DoomRotationsCheckIWAD(const char *wad,char *error,size_t cap) {
+    return loadRotations(wad,nullptr,error,cap);
+}
+bool DoomRotationsImport(const char *wad,const char *directory,char *error,size_t cap) {
+    DoomRotationsClear();
+    return directory && loadRotations(wad,directory,error,cap);
 }
 const DoomRotationPatch *DoomRotationsPatch(unsigned image,unsigned rotation) {
     auto it=patches.find({image,rotation&7});return it==patches.end()?nullptr:&it->second.view;

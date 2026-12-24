@@ -10,6 +10,9 @@ static void Redirect(SuperFx *fx, uint32_t pc, void *context) {
     superfx_set_reg(fx, 9, 0x1234);
     superfx_hook_redirect(fx, 2);
 }
+static bool Adapter(SuperFx *fx,uint32_t a,uint8_t v,void *context) {
+    (void)fx;(void)a;(void)v;(void)context;return true;
+}
 int main(void) {
     uint8_t *rom = calloc(65536, 1), *ram = calloc(65536, 1);
     uint8_t *a = calloc(65536, 1), *b = calloc(65536, 1);
@@ -23,6 +26,7 @@ int main(void) {
     superfx_cpu_write_io(fx, 0x301e, 0);
     superfx_cpu_write_io(fx, 0x301f, 0);
     fx->enhancement_mode = kSuperFxEnhancement_PresentationReplay;
+    superfx_set_cpu_ram_adapter(fx,NULL,Adapter,fx);
     const SuperFx original = *fx;
     for (unsigned hooked = 0; hooked < 2; ++hooked) {
         SuperFx traced, fast;
@@ -40,6 +44,8 @@ int main(void) {
         CHECK(memcmp(original.trace, fast.trace, sizeof(fast.trace)) == 0);
         CHECK(memcmp(original.trace, traced.trace, sizeof(traced.trace)) != 0);
         CHECK(!fast.pc_hooks && !fast.pc_hook_count && !fast.pc_hook_cap);
+        CHECK(!fast.cpu_ram_read && !fast.cpu_ram_write && !fast.cpu_ram_context);
+        CHECK(!traced.cpu_ram_read && !traced.cpu_ram_write && !traced.cpu_ram_context);
         CHECK(!superfx_replay_snapshot_with_history(fx, fx->ram, &fast, NULL, 0, false));
     }
     superfx_destroy(fx);

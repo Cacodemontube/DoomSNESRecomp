@@ -4,11 +4,11 @@
 A still in development, native PC port of SNES Doom! 
 With a bunch of quality of life improvements and much more to come!
 
-## Release v0.04
+## Release v1.0
 
-Download [DoomSNESRecomp v0.04](https://github.com/Cacodemontube/DoomSNESRecomp/releases/tag/v0.04).
+Download [DoomSNESRecomp v1.0](https://github.com/Cacodemontube/DoomSNESRecomp/releases/tag/v1.0).
 
-Download the Windows **x64** or **x86**, Linux **x64**, or macOS **Intel / Apple
+Download the Windows **x64** or **x86**, Linux **x64**, Steam Deck **x64**, or macOS **Intel / Apple
 Silicon** ZIP from GitHub Releases and extract the whole archive. On Windows,
 start **DoomSNESRecomp.exe**; on Linux or macOS, run `./DoomSNESRecomp` from a
 terminal in the extracted folder. Select your own verified
@@ -20,6 +20,17 @@ the unresolved E1M1 music crackle. The native release workflow runs the regressi
 suite on each platform and stages runtime files with `scripts/stage_runtime.py`.
 Generated build input is supplied through a temporary private draft-release asset
 and removed before publication; no ROM is uploaded.
+
+### Building v1.0 from source
+
+From a fresh Git clone, run these commands once before configuring CMake to include the launcher, runtime and networking changes.
+
+~~~sh
+git submodule update --init --recursive
+git -C recomp-ui apply --whitespace=nowarn ../patches/recomp-ui.patch
+git -C snesrecomp apply --whitespace=nowarn ../patches/snesrecomp.patch
+git -C snesrecomp/lib/recomp-net apply --whitespace=nowarn ../../../patches/recomp-net.patch
+~~~
 
 Windows runtime ZIPs can also be reproduced with
 `scripts/package_windows.ps1 -BuildDirectory build-v001-x64 -Architecture x64`

@@ -1,3 +1,24 @@
+# v1.0
+
+- Play two-player XBAND deathmatch or co-op over LAN or online, try two
+  windows on one computer, or play offline with a bot. Online rooms
+  require a compatible lobby service.
+- Vote for the next map in the game. The host can set co-op difficulty or
+  choose deathmatch rounds with 5, 10 or 20 frags, or play until level exit.
+- The host can enable Mirror Mode and Unused status bar faces for both
+  players in Lobby Mods. Mirroring adjusts turning and strafing while keeping
+  the HUD and weapons upright. Each marine reacts to their own actions.
+- Choose game sound effects, animated marines and sprite rotations for
+  your own screen in XBAND setup or the lobby. Only players who enable
+  rotations need DOOM.WAD from Doom or The Ultimate Doom. Single-player
+  settings stay separate. PC cheats are unavailable during multiplayer.
+- Reduced rendering overhead and improved frame pacing, widescreen
+  visibility and projectile interpolation.
+- Added a new launcher background, transitions, music and menu sounds.
+  The launcher remembers your audio choices and pauses its music for matches.
+- Added a Steam Deck build with an in-window file browser. Windows builds
+  can check for updates from the project's releases.
+
 # v0.04
 
 - Improved rendering performance with cached texture decoding, prepared

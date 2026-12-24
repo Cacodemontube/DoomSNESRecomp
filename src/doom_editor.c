@@ -98,11 +98,14 @@ int DoomEditorOpen(const char *rom_path) {return OpenTool(rom_path,0);}
 static int OpenTool(const char *rom_path,int converter) {
 #ifdef _WIN32
     wchar_t exe[32768],rom[32768],command[65536];DWORD n=GetModuleFileNameW(NULL,exe,32768);
-    if(!n || n>=32768)return 0;wchar_t *slash=wcsrchr(exe,L'\\');if(!slash || slash-exe>32700)return 0;wcscpy(slash+1,converter?L"DoomSNESconv.exe":L"DoomSNESed.exe");
+    if(!n || n>=32768)return 0;wchar_t *slash=wcsrchr(exe,L'\\');if(!slash || slash-exe>32600)return 0;
+    const wchar_t *name=converter?L"DoomSNESconv.exe":L"DoomSNESed.exe";
+    const wchar_t *locations[]={L"",L"..\\doomsnestools\\build\\",L"..\\..\\doomsnestools\\build\\"};
+    for(unsigned i=0;i<sizeof(locations)/sizeof(*locations);i++){swprintf(slash+1,32768-(slash+1-exe),L"%ls%ls",locations[i],name);DWORD attr=GetFileAttributesW(exe);if(attr!=INVALID_FILE_ATTRIBUTES&&!(attr&FILE_ATTRIBUTE_DIRECTORY))break;}
     if(!rom_path || !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,rom_path,-1,rom,32768))return 0;
     if(wcslen(exe)+wcslen(rom)+16>=65536)return 0;swprintf(command,65536,L"\"%ls\" --rom \"%ls\"",exe,rom);
     STARTUPINFOW si={0};PROCESS_INFORMATION pi={0};si.cb=sizeof(si);
-    if(!CreateProcessW(exe,command,NULL,NULL,FALSE,0,NULL,NULL,&si,&pi)) {SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,converter?"DoomSNESconv":"DoomSNESed",converter?"Could not open DoomSNESconv.exe. Keep the converter beside the game.":"Could not open DoomSNESed.exe. Keep the editor beside the game.",NULL);return 0;}
+    if(!CreateProcessW(exe,command,NULL,NULL,FALSE,0,NULL,NULL,&si,&pi)) {SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,converter?"DoomSNESconv":"DoomSNESed","Could not open the tool. Install it in the sibling doomsnestools/build folder or beside the game.",NULL);return 0;}
     CloseHandle(pi.hThread);CloseHandle(pi.hProcess);return 1;
 #else
     (void)rom_path;return 0;

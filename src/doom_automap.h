@@ -21,7 +21,8 @@ typedef struct DoomMapFrame {
     uint8_t text[216*144];
     DoomMapPose pose;
     uint32_t level;
-    bool valid;
+    bool valid, has_background;
+    uint8_t background;
 } DoomMapFrame;
 
 static inline DoomMapPose DoomMapInterpolate(DoomMapPose a,DoomMapPose b,double t) {
@@ -84,18 +85,20 @@ static inline void DoomMapRasterLine(uint8_t *dst,size_t pitch,unsigned width,
     }
 }
 static inline void DoomMapRaster(const DoomMapFrame *frame,DoomMapPose pose,
-    uint8_t *dst,size_t pitch,unsigned width,unsigned scale,bool overlay,
+    uint8_t *dst,size_t pitch,unsigned width,unsigned scale,bool overlay,bool mirror,
     const uint32_t palettes[144][256],const bool visible[144]) {
     for(unsigned y=0;y<144*scale;y++) {
         unsigned ny=y/scale;if(!visible[ny])continue;
         uint32_t *row=(uint32_t*)(dst+(size_t)(y+23*scale)*pitch);
         for(unsigned x=20*scale;x<(width-20)*scale;x++)
-            row[x]=overlay ? DoomMapBlend(row[x],0xff000000,0.25) : palettes[ny][0x81];
+            row[x]=overlay ? DoomMapBlend(row[x],0xff000000,0.25) : palettes[ny][frame->has_background ? frame->background : 0x81];
     }
     for(unsigned i=0;i<frame->count;i++) {
         const DoomMapLine *line=&frame->lines[i];double x1,y1,x2,y2;
         DoomMapProject(pose,line->x1,line->y1,width,scale,&x1,&y1);
         DoomMapProject(pose,line->x2,line->y2,width,scale,&x2,&y2);
+        /* Reflect just the map vectors. Its native labels are drawn below. */
+        if(mirror) {x1=width*scale-x1;x2=width*scale-x2;}
         DoomMapRasterLine(dst,pitch,width,scale,x1,y1,x2,y2,line->color,palettes,visible);
     }
     unsigned left=(width-216)/2;

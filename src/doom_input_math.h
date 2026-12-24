@@ -2,6 +2,12 @@
 #define DOOM_INPUT_MATH_H
 #include <math.h>
 #include <stdint.h>
+/* Runner input before the SNES bit-order conversion. Only swap the first
+ * player's D-pad left/right and strafe L/R. Keep every other bit intact. */
+static inline uint32_t DoomMirrorPad(uint32_t pad) {
+    const uint32_t left=(1u<<6)|(1u<<10), right=left<<1;
+    return (pad&~(left|right))|((pad&left)<<1)|((pad&right)>>1);
+}
 /* DOOM-FX rlplayer.a CJY5200/5300 converts X to 64 angle units/count.
  * Positive host X turns right (subtracts from the SNES angle). Accumulated
  * relative counts replace last-packet velocity times FPSRatio, consuming

@@ -1,0 +1,17 @@
+# Cold boot through E1M1, shoot the nearby native probe marine until it dies,
+# then continue to verify the engine respawns it without restarting the map.
+wait 400
+press start 1
+wait 150
+press start 1
+wait 150
+press a 1
+wait 150
+press a 1
+wait 500
+dump pair-ready
+press y 600
+dump after-respawn
+wait 150
+dump settled
+quit

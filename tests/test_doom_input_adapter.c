@@ -1,4 +1,4 @@
-/* Production SDL adapter and real GSU hook execution, with deterministic
+﻿/* Production SDL adapter and real GSU hook execution, with deterministic
  * keyboard/focus/mouse sources rather than driving a user's desktop. */
 #define SDL_MAIN_HANDLED 1
 #include "desktop/sdl_compat.h"
@@ -24,6 +24,8 @@ static int TestCapture(SDL_bool on) { if(on)captures++;else releases++;return 0;
 static void TestSize(SDL_Window *w,int *x,int *y) { (void)w;*x=256;*y=224; }
 #define SDL_GetWindowSize TestSize
 #include "../src/doom_input.c"
+static bool mirror_controls;
+bool DoomRendererMirrorControls(void){return mirror_controls;}
 static int test_native_menu;
 int DoomNativeMenuActive(void) { return test_native_menu; }
 int DoomPresentationMapPointer(double x,double y,int w,int h,double *nx,double *ny) { (void)w;(void)h;*nx=x;*ny=y;return 1; }
@@ -57,7 +59,7 @@ int main(void) {
     selected=1;ReadSettings();
     CHECK(!look_enabled && !jump_enabled);
     look="on";selected=0;
-    SDL_Event pause={0};pause.type=SDL_KEYDOWN;
+    SDL_Event pause;memset(&pause,0,sizeof(pause));pause.type=SDL_KEYDOWN;
 #if SNESRECOMP_SDL3
     pause.key.key=SDLK_p;
 #else
@@ -65,7 +67,7 @@ int main(void) {
 #endif
     CHECK(DoomInputEvent(&pause));
     pause.type=SDL_KEYUP;CHECK(DoomInputEvent(&pause));
-    SDL_Event renderer={0};renderer.type=SDL_KEYDOWN;
+    SDL_Event renderer;memset(&renderer,0,sizeof(renderer));renderer.type=SDL_KEYDOWN;
 #if SNESRECOMP_SDL3
     renderer.key.key=SDLK_r;
 #else
@@ -116,7 +118,7 @@ int main(void) {
     pointer="off";ReadSettings();CHECK(!DoomInputMenuPointer(&mx,&my));
     CHECK(!DoomInputMenuPosition(100,64,1));test_native_menu=0;machine.ram=NULL;
     pause.type=SDL_KEYDOWN;CHECK(DoomInputEvent(&pause));
-    SDL_Event menu={0};menu.type=SDL_MOUSEMOTION;menu.motion.yrel=48;
+    SDL_Event menu;memset(&menu,0,sizeof(menu));menu.type=SDL_MOUSEMOTION;menu.motion.yrel=48;
     CHECK(DoomInputEvent(&menu));
     CHECK(DoomInputAuxiliary(0,0)==(1u<<5));CHECK(DoomInputAuxiliary(0,0)==(1u<<5));
     field+=2;CHECK(DoomInputAuxiliary(0,0)==0);field+=2;
@@ -168,7 +170,7 @@ int main(void) {
     CHECK(DoomInputKeyboard(zoom_keys,0,0)==0x200);
     CHECK(DoomInputAuxiliary(0,0x200)==0x200);
     superfx_set_reg(fx,9,0x40);Move(fx);CHECK(superfx_reg(fx,9)==0x40);
-    SDL_Event wheel={0};wheel.type=SDL_MOUSEWHEEL;wheel.wheel.y=1;
+    SDL_Event wheel;memset(&wheel,0,sizeof(wheel));wheel.type=SDL_MOUSEWHEEL;wheel.wheel.y=1;
     CHECK(DoomInputEvent(&wheel));CHECK(map_wheel==3);
     CHECK(DoomInputAuxiliary(0,0)==2);CHECK(map_wheel==3);
     Move(fx);CHECK(map_wheel==2 && (superfx_reg(fx,9)&0x60)==0x20);
@@ -237,7 +239,7 @@ int main(void) {
         CHECK(z>=0 && z<=8);ram[0x5a8e + 14]=(uint8_t)z;
     }
     CHECK(!jump_active && !ram[0x5a8e + 14]);DoomInputKeyboard(keys,0,0);
-    SDL_Event event={0};event.type=SDL_MOUSEMOTION;event.motion.xrel=10;event.motion.yrel=-40;
+    SDL_Event event;memset(&event,0,sizeof(event));event.type=SDL_MOUSEMOTION;event.motion.xrel=10;event.motion.yrel=-40;
     CHECK(DoomInputEvent(&event));CHECK(DoomInputPitch()==10);
     Move(fx);CHECK((ram[0x5aa2]|(ram[0x5aa3]<<8))==0xfd80);CHECK(yaw_counts==0);
     Move(fx);CHECK((ram[0x5aa2]|(ram[0x5aa3]<<8))==0xfd80);
@@ -290,7 +292,35 @@ int main(void) {
     DoomInputSuspended(0);CHECK(DoomInputKeyboard(keys,0,0)==0);
     memset(keys,0,sizeof(keys));DoomInputKeyboard(keys,0,0);
     keys[SDL_SCANCODE_W]=1;CHECK(DoomInputKeyboard(keys,0,0)==0x10);
+    rom[0x1c1]^=1;DoomInputBeforeFrame();Move(fx);
+    unsigned before_mirror=(uint16_t)RamSigned(fx,0x5a8e + 20);
+    mirror_controls=true;CHECK(DoomInputMotion(2,0));Move(fx);
+    CHECK((uint16_t)RamSigned(fx,0x5a8e + 20)==(uint16_t)(before_mirror+128));
+    mirror_controls=false;CHECK(DoomInputMotion(2,0));Move(fx);
+    CHECK((uint16_t)RamSigned(fx,0x5a8e + 20)==before_mirror);
+    DoomInputSetMatchMode(1);
+    for(unsigned i=0;i<20;i++)DoomInputBeforeFrame();
+    CHECK(gameplay && DoomInputMotion(2,0) && DoomInputRequestWeapon(1));
+    DoomInputMatchCommand command,again;DoomInputPeekMatchCommand(&command);DoomInputPeekMatchCommand(&again);
+    CHECK(command.modern && command.yaw==-128 && command.weapon==2 && !memcmp(&command,&again,sizeof(command)));
+    unsigned angle=RamSigned(fx,0x5a8e + 20);Move(fx);
+    CHECK((unsigned)RamSigned(fx,0x5a8e + 20)==angle); /* Local hook cannot consume match input. */
+    DoomInputPeekMatchCommand(&again);CHECK(again.yaw==command.yaw && again.weapon==command.weapon);
+    DoomInputCommitMatchCommand();DoomInputPeekMatchCommand(&command);CHECK(command.modern && !command.yaw && !command.weapon);
+    mirror_controls=true;
+    CHECK(DoomInputMotion(2,0));DoomInputPeekMatchCommand(&command);
+    CHECK(command.modern && command.yaw==128);
+    DoomInputPeekMatchCommand(&again);CHECK(command.yaw==again.yaw);
+    DoomInputCommitMatchCommand();mirror_controls=false;
+    CHECK(DoomInputMotion(-3,0));DoomInputPeekMatchCommand(&command);CHECK(command.yaw==192);
+    DoomInputRollback match_saved;CHECK(DoomInputRollbackSave(&match_saved,sizeof(match_saved))==sizeof(match_saved));
+    DoomInputCommitMatchCommand();CHECK(DoomInputRollbackLoad(&match_saved,sizeof(match_saved)));
+    DoomInputPeekMatchCommand(&command);CHECK(command.yaw==192);
+    test_native_menu=1;DoomInputBeforeFrame();DoomInputPeekMatchCommand(&command);CHECK(!command.modern);
+    test_native_menu=0;DoomInputPeekMatchCommand(&command);CHECK(command.modern && !command.yaw);
+    DoomInputSetMatchMode(0);DoomInputPeekMatchCommand(&command);CHECK(!command.modern);
     DoomInputShutdown();superfx_destroy(fx);free(rom);free(ram);
+    puts("Match input: gameplay lifetime, non-consuming peek, commit, local-hook isolation, menu discard and rollback passed");
     puts("Input adapter: real GSU hook, concurrent strafe/turn, capture, focus, pause, disable and ROM guards passed");
     return 0;
 }

@@ -3,7 +3,7 @@ id = "doom.presentation"
 version = "1.0.0"
 name = "Doom Display Enhancements"
 author = "DoomSNESRecomp contributors"
-description = "Display enhancements and optional modern keyboard and mouse controls."
+description = "Customize the display, automap, frame rate and keyboard and mouse controls."
 license = "PolyForm-Noncommercial-1.0.0"
 resolver = "declarative"
 save_compatibility = "shared"
@@ -15,7 +15,7 @@ rom_sha256 = "d45e26eb10c323ecd480e5f2326b223e29264c3adde67f48f0d2791128e519e8"
 [[feature]]
 id = "widescreen"
 name = "Adaptive widescreen"
-description = "Expand the world view to the selected aspect ratio. Fit follows the window; the status bar stays centered."
+description = "See more of the level on wide displays. Choose an aspect ratio or use Fit to window to follow the window size. The status bar stays centered."
 group = "Presentation"
 default_enabled = false
 presentation_only = true
@@ -54,7 +54,7 @@ label = "Fit to window"
 [[feature]]
 id = "presentation-fps"
 name = "Interpolated frame rate"
-description = "Interpolate the camera, weapon sway and automap at the selected presentation rate while keeping the original game speed. Works at 4:3 and widescreen."
+description = "Smooth out turns, weapon sway and moving objects while keeping the original game speed. Auto follows your display's refresh rate. You can also choose a fixed frame rate."
 group = "Presentation"
 default_enabled = false
 presentation_only = true
@@ -105,7 +105,7 @@ label = "360"
 [[feature]]
 id = "render-resolution"
 name = "Higher 3D resolution"
-description = "Render world geometry, wall textures and automap lines at a higher resolution. Objects are sampled from original artwork at the selected resolution; HUD and weapons retain their original pixel art. Higher levels require more CPU time."
+description = "Sharpen walls, floors, objects and automap lines. Weapons and the HUD keep their original pixel art. Start at 2x and increase the resolution if your PC can keep up."
 group = "Presentation"
 default_enabled = false
 presentation_only = true
@@ -136,7 +136,7 @@ label = "4x (864 x 576 at 4:3)"
 [[feature]]
 id = "transparent-automap"
 name = "Transparent automap"
-description = "Show the automap over a lightly dimmed 3D view so you can see gameplay behind it. Uses the selected resolution and interpolated frame rate."
+description = "Keep the world in view as you check the map. The scene darkens slightly so you can read the map lines while moving."
 group = "Presentation"
 default_enabled = false
 presentation_only = true
@@ -148,7 +148,7 @@ id = "doom.presentation.automap"
 [[feature]]
 id = "modern-controls"
 name = "Modern keyboard + mouse"
-description = "W/S move, A/D strafe, Shift runs, Ctrl crouches when Crouching is enabled, Space jumps when Jumping is enabled, E uses doors/switches, Enter pauses. Number keys 1-7 select owned weapons. Automap: + / - or the mouse wheel zoom. Left mouse fires; mouse turns and shifts the horizon when Vertical look is enabled. In menus, move the mouse up/down and click to confirm. Escape releases the cursor."
+description = "Move with W and S, strafe with A and D, and hold Shift to run. Use the mouse to turn, left-click to fire and right-click or press E to open doors and use switches.\nPress 1–7 to select a weapon, Tab for the automap and Enter to pause. Zoom the map with the wheel or + and -.\nWith the options below enabled, press Space to jump, hold Ctrl to crouch or move the mouse vertically to look up and down. Escape releases the cursor."
 group = "Controls"
 default_enabled = false
 presentation_only = false

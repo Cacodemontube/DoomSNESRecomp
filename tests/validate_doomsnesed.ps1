@@ -13,7 +13,7 @@ if(Test-Path -LiteralPath $evidence){throw "Evidence already exists: $evidence"}
 New-Item -ItemType Directory -Force "$evidence/runtime/editor","$evidence/runtime/dumps" | Out-Null
 & powershell -NoProfile -ExecutionPolicy Bypass -File "$root/editor/build_editor.ps1"
 if($LASTEXITCODE){throw 'Editor build failed.'}
-$test = Start-Process -FilePath "$root/build/DoomSNESed.exe" -ArgumentList @('--self-test',('"'+$romPath+'"'),('"'+$evidence+'"')) -WindowStyle Hidden -Wait -PassThru
+$test = Start-Process -FilePath "$root/../DoomSNESTools/build/DoomSNESed.exe" -ArgumentList @('--self-test',('"'+$romPath+'"'),('"'+$evidence+'"')) -WindowStyle Hidden -Wait -PassThru
 if($test.ExitCode){throw (Get-Content "$evidence/results.txt" -Raw)}
 Copy-Item -LiteralPath "$build/DoomSNESRecomp.exe" -Destination "$evidence/runtime"
 foreach($folder in @('assets','mods')) {Copy-Item -LiteralPath "$build/$folder" -Destination "$evidence/runtime" -Recurse}
@@ -80,3 +80,4 @@ try {
     if($process -and !$process.HasExited){Stop-Process -Id $process.Id}
     foreach($key in $previous.Keys){[Environment]::SetEnvironmentVariable($key,$previous[$key],'Process')}
 }
+

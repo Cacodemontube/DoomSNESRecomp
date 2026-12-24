@@ -1,0 +1,21 @@
+# First controller drives the selected view; second controller drives its opponent.
+wait 400
+press start 1
+wait 150
+press start 1
+wait 150
+press a 1
+wait 150
+press a 1
+wait 500
+dump view-before
+press up 90
+dump view-local-move
+wait 30
+press p2:right 60
+press p2:y 180
+dump view-remote-fire
+press y 180
+dump view-local-fire
+wait 30
+quit

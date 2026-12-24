@@ -1,0 +1,15 @@
+# Boot the same map in each isolated profile; wait for host-state transfer.
+wait 400
+press start 1
+wait 150
+press start 1
+wait 150
+press a 1
+wait 150
+press a 1
+wait 1000
+dump network-ready
+press y 600
+dump network-after
+wait 120
+quit

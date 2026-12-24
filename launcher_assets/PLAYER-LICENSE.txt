@@ -1,0 +1,19 @@
+XM player: jar_xm.h, from raylib 5.5
+Upstream: https://github.com/raysan5/raylib/blob/5.5/src/external/jar_xm.h
+Original libxm author: Romain "Artefact2" Dalmaso
+Contributor: Dan Spencer
+Single-header packaging: Joshua Adam Reisenauer
+
+DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE
+Version 2, December 2004
+
+Copyright (C) 2004 Sam Hocevar <sam@hocevar.net>
+
+Everyone is permitted to copy and distribute verbatim or modified
+copies of this license document, and changing it is allowed as long
+as the name is changed.
+
+DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE
+TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION
+
+0. You just DO WHAT THE FUCK YOU WANT TO.

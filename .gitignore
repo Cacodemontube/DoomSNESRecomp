@@ -26,3 +26,10 @@
 
 .DS_Store
 build-error.txt
+
+# Verified local generated code, kept outside disposable evidence trees.
+/generated/
+/optimization-work/
+/cleanup-records/
+
+/compiler-profiles/

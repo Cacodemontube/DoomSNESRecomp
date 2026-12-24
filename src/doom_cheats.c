@@ -12,7 +12,7 @@
 #include <string.h>
 
 static SuperFx *core;
-static int enabled, suspended, god, clip, map_mode, map_original;
+static int enabled, suspended, multiplayer, god, clip, map_mode, map_original;
 static unsigned field, last_tick;
 static char typed[11];
 static unsigned length, pending;
@@ -70,16 +70,16 @@ static int Level(unsigned e,unsigned m) {
         ? (int)((e-1)*9+m-1) : -1;
 }
 static void Settings(void) {
-    enabled=snes_mod_runtime_feature_enabled_c("doom.cheats","keyboard-cheats");
+    enabled=!multiplayer && snes_mod_runtime_feature_enabled_c("doom.cheats","keyboard-cheats");
 }
 SNES_MOD_CONSTRUCTOR(RegisterDoomCheats) {
-    snes_mod_register_activation_plugin("doom.cheats.keyboard",Settings);
+    snes_mod_register_single_player_plugin("doom.cheats.keyboard",Settings);
     snes_mod_register_reset_callback(Settings);
 }
 static void Tick(SuperFx *fx,uint32_t pc,void *context) {
     (void)pc;(void)context;
     last_tick=field;
-    if(suspended)return;
+    if(suspended || multiplayer)return;
     unsigned p=Player(fx),command=pending;pending=0;
     if(!ValidPlayer(fx,p))return;
     if(map_mode && !fx->ram[0x46])map_mode=0; /* native level initialization */
@@ -216,6 +216,15 @@ void DoomCheatsReset(void) {
 #endif
 }
 void DoomCheatsShutdown(void) { Remove();DoomCheatsReset();DoomMusicReset(); }
+void DoomCheatsSetMultiplayer(int value) {
+    value=value!=0;if(value==multiplayer)return;
+    multiplayer=value;length=pending=0;
+    if(value) {
+        if(core && map_mode)core->ram[0x46]=(uint8_t)map_original;
+        if(core && god)SelectFace(core,0);
+        Remove();DoomCheatsReset();enabled=0;
+    }
+}
 void DoomCheatsSuspended(int value) { suspended=value;length=pending=0; }
 void DoomCheatsBeforeFrame(void) {
     Settings();++field;

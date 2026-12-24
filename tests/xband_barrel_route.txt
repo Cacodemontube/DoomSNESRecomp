@@ -1,0 +1,19 @@
+# Native E1M1 start, turn toward the first-room barrels, then fire.
+wait 400
+press start 1
+wait 150
+press start 1
+wait 150
+press a 1
+wait 150
+press a 1
+wait 500
+dump barrel-before
+press right 24
+wait 15
+dump barrel-aim
+press y 300
+dump barrel-after
+wait 60
+dump barrel-settled
+quit

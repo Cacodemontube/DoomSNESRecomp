@@ -1,5 +1,7 @@
 /* Doom (USA), Reality engine presentation renderer.
  *
+ * The optimized wide, high-resolution path reconstructs the complete world
+ * from one camera, retaining the native three-view path as the fallback.
  * The original game builds its world in three 72-pixel strips. Capture just
  * before its BSP traversal, then replay the complete geometry/trace/draw
  * chain against private cartridge RAM for each camera. The side cameras see
@@ -19,7 +21,9 @@
 #include "doom_weapon.h"
 #include "doom_weapon_sprite.h"
 #include "doom_resolution.h"
+#include "doom_world_palette.h"
 #include "doom_automap.h"
+#include "doom_editor_patch.h"
 #include "doom_music.h"
 #include "doom_input.h"
 #include "doom_crosshair.h"
@@ -48,12 +52,37 @@ typedef SDL_sem DoomSemaphore;
 #endif
 #endif
 
-#if defined(DOOM_DIAGNOSTIC_BUILD) && !defined(DOOM_RENDERER_SYNCHRONOUS)
+#if (defined(DOOM_DIAGNOSTIC_BUILD) || defined(DOOM_REPLAY_PROFILE)) && !defined(DOOM_RENDERER_SYNCHRONOUS)
 #define DOOM_PROFILE_RENDERER 1
 static double RendererMilliseconds(void)
 {
     return (double)SDL_GetPerformanceCounter() * (1000.0 / SDL_GetPerformanceFrequency());
 }
+#endif
+
+/* Opt-in inclusive host wall times. Keep measurement outside worker jobs;
+ * private replay and all joins finish before these scopes close. */
+#ifndef DOOM_RENDERER_SYNCHRONOUS
+static double RenderPhaseStart(void) {
+    static int enabled=-1;
+    if(enabled<0) {
+        const char *value=getenv("DOOM_RENDER_PHASE_TIMING");
+        enabled=value && !strcmp(value,"1");
+    }
+    return enabled ? (double)SDL_GetPerformanceCounter()/SDL_GetPerformanceFrequency() : 0;
+}
+static void RenderPhaseEnd(unsigned stage,double start) {
+    static double total[2],maximum[2];static unsigned count[2];
+    if(!start)return;
+    double elapsed=((double)SDL_GetPerformanceCounter()/SDL_GetPerformanceFrequency()-start)*1000;
+    total[stage]+=elapsed;if(elapsed>maximum[stage])maximum[stage]=elapsed;
+    if(++count[stage]%120==0)
+        fprintf(stderr,"[doom-render-phase] stage=%s count=%u mean_ms=%.6f max_ms=%.6f\n",
+            stage?"world-raster":"view-replay",count[stage],total[stage]/count[stage],maximum[stage]);
+}
+#else
+static double RenderPhaseStart(void){return 0;}
+static void RenderPhaseEnd(unsigned stage,double start){(void)stage;(void)start;}
 #endif
 
 enum {
@@ -92,6 +121,8 @@ typedef struct RenderInputs {
     bool has_previous, interpolation, snapshot_map, metadata;
     unsigned resolution_scale;
     bool native_sprites;
+    bool widescreen;
+    unsigned reduced_build;
 } RenderInputs;
 
 typedef struct RenderJob {
@@ -107,6 +138,7 @@ typedef struct RenderJob {
     uint8_t *floor_used;
     DoomResolutionScene *resolution_scene;
     unsigned third;
+    bool host_world;
     uint64_t instructions;
 #ifdef DOOM_PROFILE_RENDERER
     double profile_total, profile_build, profile_draw, profile_metadata, profile_decode;
@@ -140,6 +172,9 @@ typedef struct RenderState {
 #endif
     unsigned resolution_scale;
     bool async_timeline;
+    bool triplet_timeline;
+    bool triplet_presented;
+    bool match_view, mirror;
     bool look_enabled;
     double horizon_offset, requested_horizon_offset, captured_horizon_offset;
     DoomResolutionScene resolution_scenes[3];
@@ -152,8 +187,9 @@ typedef struct RenderState {
     double resolution_cache_horizon;
     uint32_t resolution_cache_palettes[DOOM_VIEW_HEIGHT][256];
     bool resolution_cache_rows[DOOM_VIEW_HEIGHT];
-    bool transparent_map, map_hooks, map_recording, map_pending_valid, snapshot_map;
+    bool transparent_map_requested, native_overlay, native_map_always, transparent_map, map_hooks, map_recording, map_pending_valid, snapshot_map;
     unsigned map_third, map_interval, map_object, map_object_edge;
+    int map_background,map_rotates;
     DoomMapFrame map_pending, map_current, map_previous, map_presented;
     uint8_t pictures[3][DOOM_VIEW_WIDTH * DOOM_VIEW_HEIGHT];
     uint8_t object_pixels[3][DOOM_VIEW_WIDTH * DOOM_VIEW_HEIGHT];
@@ -164,6 +200,7 @@ typedef struct RenderState {
     uint8_t floor_used[3][kMaxSectors];
     uint8_t floor_colors[2][kMaxSectors][DOOM_VIEW_HEIGHT][2];
     uint32_t palettes[DOOM_VIEW_HEIGHT][256];
+    DoomWorldPaletteCache world_palette_cache;
     bool visible_rows[DOOM_VIEW_HEIGHT];
     uint8_t map_picture[kPpuBufWidth], map_x[kPpuBufWidth];
     uint8_t map_y[DOOM_VIEW_HEIGHT][kPpuBufWidth];
@@ -190,6 +227,7 @@ typedef struct RenderState {
     bool has_snapshot, has_previous, has_presented, cached, scene_motion;
     bool cached_resolution_scene;
     unsigned field, captured_field, interval, generation;
+    double interpolation_start, presented_time;
     unsigned cached_generation;
     Camera previous, current, cached_camera;
     uint64_t cached_scene_key;
@@ -210,15 +248,59 @@ static uint64_t texture_cache_epoch;
 static void StopWorkers(void);
 static void StopAsyncRenderer(void);
 static void InvalidateAsyncPicture(void);
+static void StopTripletRenderer(void);
+static void InvalidateTripletPicture(void);
+static bool NativeMenu(void);
 #ifndef DOOM_RENDERER_SYNCHRONOUS
 static bool AsyncRequested(void);
+static bool TripletRequested(void);
+#endif
+
+/* Two physical cores benefit from one raster worker plus the caller.
+ * Keep the original three-way policy when topology is unavailable or the
+ * process has a different physical-core count. Geometry workers are intact. */
+#ifndef DOOM_RENDERER_SYNCHRONOUS
+#ifdef _WIN32
+#include <windows.h>
+#endif
+static unsigned ResolutionRasterParts(void) {
+    static unsigned cached;
+    if (cached) return cached;
+    cached = 3;
+#ifdef _WIN32
+    DWORD bytes = 0;
+    DWORD_PTR process_mask = 0, system_mask = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) &&
+        !GetLogicalProcessorInformation(NULL, &bytes) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+        bytes && bytes % sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION) == 0) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION *info = malloc(bytes);
+        if (info) {
+            if (GetLogicalProcessorInformation(info, &bytes)) {
+                unsigned cores = 0;
+                for (unsigned i = 0; i < bytes / sizeof(*info); i++)
+                    if (info[i].Relationship == RelationProcessorCore &&
+                        (info[i].ProcessorMask & process_mask))
+                        cores++;
+                if (cores == 2) cached = 2;
+#ifdef DOOM_DIAGNOSTIC_BUILD
+                fprintf(stderr, "[doom-raster-policy] parts=%u physical_cores=%u affinity=%llx\n", cached,
+                        cores, (unsigned long long)process_mask);
+#endif
+            }
+            free(info);
+        }
+    }
+#endif
+    return cached;
+}
+
 #endif
 static unsigned ResolutionRasterSplit(unsigned first,unsigned last,unsigned part,
-                                     bool wide,unsigned scale)
+                                     bool wide,unsigned scale,unsigned parts)
 {
     unsigned quantum=wide && scale==1 ? 2 : 1;
     unsigned groups=(last-first+quantum-1)/quantum;
-    unsigned offset=groups*part/3*quantum;
+    unsigned offset=groups*part/parts*quantum;
     return first+(offset<last-first ? offset : last-first);
 }
 
@@ -228,6 +310,12 @@ static void DrawResolutionRange(uint8_t *dst,size_t pitch,unsigned width,unsigne
 static uint16_t ReadWord(const uint8_t *ram, unsigned address)
 {
     return ram[address] | ((uint16_t)ram[address + 1] << 8);
+}
+static unsigned CameraObject(const uint8_t *ram)
+{
+    unsigned object=ReadWord(ram,0x18c);
+    return object>=kObjects && object<kObjects+kMaxObjects*kObjectSize &&
+        (object-kObjects)%kObjectSize==0 && ram[object+5]==0 ? object : kObjects;
 }
 
 static void WriteWord(uint8_t *ram, unsigned address, uint16_t value)
@@ -297,7 +385,11 @@ static void Capture(SuperFx *fx, uint32_t pc, void *context)
     (void)pc;
     (void)context;
     bool automap=ReadWord(fx->ram,kAutoMap)!=0;
-    if (!(s.widescreen || s.interpolation || s.resolution_scale > 1 || s.look_enabled || s.transparent_map || DoomRotationsEnabled()) || !s.ram ||
+    /* Multiplayer publishes completed simulation ticks separately. The
+     * retail strip-transfer loop can reach this hook later with an older
+     * copy; accepting it would rewind the camera between fresh ticks. */
+    if(s.match_view && fx==s.fx && !automap)return;
+    if (!(s.widescreen || s.interpolation || s.resolution_scale > 1 || s.look_enabled || s.transparent_map || DoomRendererMirrorActive() || DoomRotationsEnabled()) || !s.ram ||
         (automap && !s.transparent_map))
         return;
 
@@ -341,6 +433,14 @@ static void Capture(SuperFx *fx, uint32_t pc, void *context)
         s.previous = from_presented
             ? s.cached_camera : s.current;
         s.interval = gap;
+        /* A displayed endpoint belongs to its actual presentation time.
+         * Starting its new ramp at the capture instead repeats a fraction
+         * of a frame at every native update. With 60Hz display vs 60.099Hz
+         * simulation that fraction drifts slowly, producing speed pulses
+         * despite a steady picture counter. Native endpoints keep their
+         * existing delayed timeline; displayed endpoints advance by the
+         * full time since the last displayed pose. */
+        s.interpolation_start = from_presented ? s.presented_time : now;
     }
     s.scene_motion = false;
     if (continuity) {
@@ -351,8 +451,10 @@ static void Capture(SuperFx *fx, uint32_t pc, void *context)
                 if (memcmp(s.previous_ram + a, fx->ram + a, 4))
                     s.scene_motion = true;
             }
-        for (unsigned i = 1; i < kMaxObjects; i++) {
+        const unsigned camera_object=CameraObject(fx->ram);
+        for (unsigned i = 0; i < kMaxObjects; i++) {
             const unsigned a = kObjects + i * kObjectSize;
+            if(a==camera_object)continue;
             if (ReadWord(fx->ram, a) != 0xffff &&
                 ReadWord(s.previous_ram, a) != 0xffff &&
                 (memcmp(s.previous_ram + a + 6, fx->ram + a + 6, 10) ||
@@ -377,8 +479,24 @@ static void Capture(SuperFx *fx, uint32_t pc, void *context)
     s.stats.captures++;
 }
 
+void DoomRendererSetMatchView(const SuperFx *view) {
+    s.match_view=view!=NULL;
+    /* Local display state can lead the delayed shared input. A prepared 3D
+     * view must not supersede a map capture from the local display core. */
+    if(!view || !s.supported || !s.ram || ReadWord(view->ram,kAutoMap) ||
+       ReadWord(s.fx->ram,kAutoMap))return;
+    Capture((SuperFx *)view,kBsp,NULL);
+    if(s.has_snapshot) {
+        /* SimulationView stops just before BSP, with GO cleared. Restart
+         * only our private replay; never run or edit the shared world. */
+        s.snapshot.r[15].data=kBsp;s.snapshot.r[15].modified=false;
+        s.snapshot.pipeline=1;s.snapshot.pipeline_pc=UINT32_MAX;
+        s.snapshot.sfr|=kGsuGo;
+    }
+}
+
 static bool MapActive(void) {
-    return s.fx && s.supported && ReadWord(s.fx->ram,kAutoMap)!=0 &&
+    return s.fx && s.supported && (s.native_map_always || ReadWord(s.fx->ram,kAutoMap)!=0) &&
         (!g_snes || !g_snes->ram || (g_snes->ram[0x2c]&0x40));
 }
 static void CaptureMapBegin(SuperFx *fx,uint32_t pc,void *context) {
@@ -387,7 +505,8 @@ static void CaptureMapBegin(SuperFx *fx,uint32_t pc,void *context) {
     s.map_pending_valid=MapActive();s.map_recording=s.map_pending_valid;s.map_third=0;s.map_object=s.map_object_edge=0;
     if(!s.map_pending_valid)return;
     Camera camera=ReadCamera(fx->ram);
-    s.map_pending.pose=(DoomMapPose){camera.x,camera.y,camera.angle,ReadWord(fx->ram,kMapScale)/32768.0};
+    s.map_pending.pose=(DoomMapPose){camera.x,camera.y,s.map_rotates?camera.angle:0,ReadWord(fx->ram,kMapScale)/32768.0};
+    s.map_pending.background=(uint8_t)s.map_background;s.map_pending.has_background=true;
     s.map_pending.level=ReadWord(fx->ram,kLevelIdentity)|(ReadWord(fx->ram,kLevelIdentity+2)<<16);
     if(s.transparent_map)Capture(fx,pc,context);
 }
@@ -456,6 +575,22 @@ static void ConfigureMapHooks(SuperFx *fx,bool enabled) {
     }
 }
 
+/* Explicit local diagnostic: observe the automap allocation without changing
+ * authoritative state. One entry/exit pair per process, no per-frame dumps. */
+static void ProbeAutomapWorkspace(SuperFx *fx,uint32_t pc,void *context)
+{
+    (void)context;static unsigned seen,active;unsigned strip=pc==0xeaa3?ReadWord(fx->ram,0x0a):active;if(strip>72||strip%36)return;if(pc==0xeaa3)active=strip;unsigned bit=1u<<((strip/36)*2+(pc==0xeaa3?0:1));
+    const char *dir=getenv("DOOM_AUTOMAP_WORKSPACE_PROBE");
+    if(!dir||!*dir||(seen&bit))return;
+    seen|=bit;char path[4096];const char *name=pc==0xeaa3?"map-entry":"map-exit";
+    if(snprintf(path,sizeof(path),"%s/%s-%u.ram",dir,name,strip)>=(int)sizeof(path))return;
+    FILE *f=fopen(path,"wb");if(f){fwrite(fx->ram,1,fx->ram_size,f);fclose(f);}
+    if(snprintf(path,sizeof(path),"%s/%s-%u.json",dir,name,strip)>=(int)sizeof(path))return;
+    f=fopen(path,"w");if(!f)return;
+    fprintf(f,"{\"sfr\":%u,\"pbr\":%u,\"rombr\":%u,\"rambr\":%u,\"scbr\":%u,\"scmr\":%u,\"colr\":%u,\"por\":%u,\"cbr\":%u,\"ramaddr\":%u,\"r\":[",fx->sfr,fx->pbr,fx->rombr,fx->rambr,fx->scbr,fx->scmr,fx->colr,fx->por,fx->cbr,fx->ramaddr);
+    for(unsigned r=0;r<16;r++)fprintf(f,"%s%u",r?",":"",fx->r[r].data);
+    fprintf(f,"]}\n");fclose(f);
+}
 void DoomRendererConfigure(SuperFx *fx, bool widescreen, bool interpolation,
                            unsigned width)
 {
@@ -477,6 +612,11 @@ void DoomRendererConfigure(SuperFx *fx, bool widescreen, bool interpolation,
         s.rom_identity = fx ? fx->rom : NULL;
         s.ram_identity = fx ? fx->ram : NULL;
         s.supported = SupportedRom(fx);
+        int native_mode=s.supported?DoomEditorRomAutomapOverlay(fx->rom,fx->rom_size):0;
+        s.native_overlay=native_mode!=0;s.native_map_always=native_mode==2;
+        s.map_background=129;s.map_rotates=1;
+        if(s.supported)DoomEditorRomAutomapSettings(fx->rom,fx->rom_size,&s.map_background,&s.map_rotates);
+        s.transparent_map=s.transparent_map_requested || s.native_overlay;
         /* Super FX reset can preserve hook slots while cartridge/session
          * replacement invalidates our registration flags. Remove our map
          * observers from the new live core before deciding to rearm them. */
@@ -499,7 +639,14 @@ void DoomRendererConfigure(SuperFx *fx, bool widescreen, bool interpolation,
     s.widescreen = widescreen;
     s.interpolation = interpolation;
 #ifndef DOOM_RENDERER_SYNCHRONOUS
-    s.async_timeline = AsyncRequested() && !widescreen && interpolation && s.resolution_scale <= 1;
+    bool triplet_timeline=TripletRequested() && widescreen && interpolation && s.resolution_scale>1 &&
+        !s.match_view && !NativeMenu() && !DoomMusicBusy();
+    if(triplet_timeline!=s.triplet_timeline) {
+        s.triplet_timeline=triplet_timeline;s.has_previous=s.cached=false;
+    }
+    s.async_timeline = interpolation &&
+        ((AsyncRequested() && !widescreen && s.resolution_scale<=1) ||
+         triplet_timeline);
 #else
     s.async_timeline = false;
 #endif
@@ -508,9 +655,13 @@ void DoomRendererConfigure(SuperFx *fx, bool widescreen, bool interpolation,
     /* Install the line/text observers only while the native map is open;
      * extra per-instruction hook lookups must not tax normal 3D gameplay. */
     ConfigureMapHooks(fx,s.supported && ReadWord(fx->ram,kAutoMap)!=0 &&
-        (interpolation || s.resolution_scale>1 || s.transparent_map));
+        (interpolation || s.resolution_scale>1 || s.transparent_map || DoomRendererMirrorActive()));
+    if(fx&&s.supported&&getenv("DOOM_AUTOMAP_WORKSPACE_PROBE")){
+        superfx_set_pc_hook(fx,0xeaa3,ProbeAutomapWorkspace,NULL);
+        superfx_set_pc_hook(fx,0xeaaf,ProbeAutomapWorkspace,NULL);
+    }
 
-    if (!s.supported || !(widescreen || interpolation || s.resolution_scale > 1 || s.look_enabled || s.transparent_map || DoomRotationsEnabled())) {
+    if (!s.supported || !(widescreen || interpolation || s.resolution_scale > 1 || s.look_enabled || s.transparent_map || DoomRendererMirrorActive() || DoomRotationsEnabled())) {
         if (s.hook_installed) {
             superfx_set_pc_hook(fx, kBsp, NULL, NULL);
             s.hook_installed = false;
@@ -566,7 +717,7 @@ static bool WeaponGameplay(const Ppu *ppu)
 {
     return ppu && s.fx && s.supported &&
         (!g_snes || !g_snes->ram || (g_snes->ram[0x2c] & 0x40)) &&
-        ReadWord(s.fx->ram, kAutoMap) == 0;
+        (ReadWord(s.fx->ram, kAutoMap) == 0 || s.native_overlay);
 }
 
 static bool NativeMenu(void)
@@ -576,6 +727,39 @@ static bool NativeMenu(void)
     return !DoomMusicBusy() && s.supported && s.has_snapshot && g_snes && g_snes->ram &&
         (DoomNativeMenuActive() ||
          (ReadWord(g_snes->ram, 0x2d) == 8 && ReadWord(g_snes->ram, 0x2f) == 8));
+}
+
+void DoomRendererSetMirror(bool enabled) {
+    s.mirror = enabled;
+}
+
+bool DoomRendererMirrorActive(void) {
+    return s.mirror && s.supported;
+}
+
+bool DoomRendererMirrorControls(void) {
+    return DoomRendererMirrorActive() && (s.has_snapshot || MapActive()) &&
+        g_snes && g_snes->ram && (g_snes->ram[0x2c] & 0x40) &&
+        !NativeMenu() && !DoomMusicBusy();
+}
+
+/* The replay cache is always in native world coordinates. Reflect only the
+ * completed viewport in the output surface, before weapon, text and UI.
+ * The black borders and partially uploaded scanlines belong to the PPU. */
+void DoomRendererMirrorWorld(uint8_t *dst, size_t pitch, unsigned width, unsigned scale) {
+    if (!dst || !DoomRendererMirrorActive() || !scale || scale>4 ||
+        width<256 || width>kPpuBufWidth || pitch<width*scale*4) return;
+    const unsigned left=(s.widescreen ? kNativeViewX : (width-256)/2+kNativeViewX)*scale;
+    const unsigned right=s.widescreen ? (width-kNativeViewX)*scale : left+DOOM_VIEW_WIDTH*scale;
+    for (unsigned y=0;y<DOOM_VIEW_HEIGHT;y++) {
+        if (!s.visible_rows[y]) continue;
+        for (unsigned dy=0;dy<scale;dy++) {
+            uint32_t *row=(uint32_t *)(dst+((kNativeViewY+y)*scale+dy)*pitch);
+            for (unsigned i=left,j=right-1;i<j;++i,--j) {
+                uint32_t tmp=row[i];row[i]=row[j];row[j]=tmp;
+            }
+        }
+    }
 }
 
 void DoomRendererDrawCrosshair(uint8_t *dst,size_t pitch,unsigned width,unsigned height) {
@@ -603,6 +787,7 @@ void DoomRendererDrawCrosshair(uint8_t *dst,size_t pitch,unsigned width,unsigned
         }
     }
     int center_x=(int)lround(cx*scale),center_y=(int)lround(cy*scale);
+    if (DoomRendererMirrorActive() && color==0xffff0000) center_x=(int)width-(int)scale-center_x;
     int left=(int)(width-256*scale)/2+20*scale,right=left+216*scale;
     if(s.widescreen) {left=20*scale;right=width-20*scale;}
     if(center_x<left || center_x>=right || center_y<23*(int)scale || center_y>=167*(int)scale)return;
@@ -712,7 +897,7 @@ void DoomRendererDrawMenuPointer(uint8_t *dst,size_t pitch,unsigned width,unsign
 static bool Gameplay(const Ppu *ppu)
 {
     return ppu && s.fx && s.has_snapshot && s.supported &&
-        (s.widescreen || s.interpolation || s.resolution_scale > 1 || s.look_enabled || s.transparent_map || DoomRotationsEnabled()) &&
+        (s.widescreen || s.interpolation || s.resolution_scale > 1 || s.look_enabled || s.transparent_map || DoomRendererMirrorActive() || DoomRotationsEnabled()) &&
         /* Capture runs inside the next native field, before PreparePpu and
          * EndSimFrame publish it. That pending field is fresh, not unsigned
          * history-age underflow. Other future or old snapshots stay invalid. */
@@ -848,6 +1033,15 @@ static void NormalizeObjectLighting(SuperFx *fx, uint32_t pc, void *context)
     superfx_set_reg(fx, 3, scale >> 15);
 }
 
+#ifdef DOOM_SINGLE_VIEW_PROBE
+static void SingleViewObserveNativeLight(SuperFx *fx,int yaw);
+static void SingleViewObjectLightHook(SuperFx *fx,uint32_t pc,void *context) {
+    const RenderJob *job=context;
+    if(job->yaw)NormalizeObjectLighting(fx,pc,context);
+    SingleViewObserveNativeLight(fx,job->yaw);
+}
+#endif
+
 static void RecordFloorPixel(SuperFx *fx, uint32_t pc, void *context)
 {
     (void)pc;
@@ -911,6 +1105,12 @@ static void RecordSkyPixel(SuperFx *fx, uint32_t pc, void *context)
     job->floors[offset] = job->floors[offset + 1] = (uint16_t)sky;
 }
 
+static void FinishHostGeometryBuild(SuperFx *fx,uint32_t pc,void *context) {
+    (void)pc;(void)context;
+    /* BSP, vertices and native visible lists are complete. The following
+     * native-resolution strip trace is replaced by the host rasterizer. */
+    superfx_hook_redirect(fx,0xc833); /* STOP at c833 retires with prefetched PC c835. */
+}
 static bool RunPrivateTask(RenderJob *job, SuperFx *source, SuperFx *result,
                            unsigned stop_pc)
 {
@@ -922,13 +1122,20 @@ static bool RunPrivateTask(RenderJob *job, SuperFx *source, SuperFx *result,
     const double replay_start = RendererMilliseconds();
 #endif
     bool completed;
-    if (job->yaw || job->floors) {
+    if(job->inputs.reduced_build>1 && stop_pc==0xc835) {
+        const SuperFxReplayPcHook hooks[]={{0xc818,FinishHostGeometryBuild,job}};
+        completed=superfx_replay_snapshot_with_history(source,job->ram,result,hooks,1,false);
+    } else if (job->yaw || job->floors) {
         const bool draw = source->r[15].data == kDrawA ||
             source->r[15].data == kDrawB || source->r[15].data == kDrawC ||
             source->r[15].data == kMiscA || source->r[15].data == kMiscB || source->r[15].data == kMiscC;
         const SuperFxReplayPcHook build_hooks[] = {
             {kWallLightScale, NormalizeWallLighting, job},
+#ifdef DOOM_SINGLE_VIEW_PROBE
+            {kObjectLightScale, SingleViewObjectLightHook, job},
+#else
             {kObjectLightScale, NormalizeObjectLighting, job},
+#endif
         };
         const SuperFxReplayPcHook draw_hooks[] = {
             {kFloorPlot, RecordFloorPixel, job},
@@ -944,9 +1151,15 @@ static bool RunPrivateTask(RenderJob *job, SuperFx *source, SuperFx *result,
             {0xe5bf, RecordMessagePixel, job},
             {0xe5c2, RecordMessagePixel, job},
         };
+#ifdef DOOM_SINGLE_VIEW_PROBE
+        completed = superfx_replay_snapshot_with_history(source, job->ram, result,
+            draw ? draw_hooks : job->yaw ? build_hooks : build_hooks+1,
+            draw ? sizeof(draw_hooks)/sizeof(draw_hooks[0]) : job->yaw ? 2 : 1, false);
+#else
         completed = superfx_replay_snapshot_with_history(source, job->ram, result,
             draw ? draw_hooks : job->yaw ? build_hooks : NULL,
             draw ? sizeof(draw_hooks)/sizeof(draw_hooks[0]) : job->yaw ? 2 : 0, false);
+#endif
     } else {
         completed = superfx_replay_snapshot_with_history(source, job->ram, result,
                                                          NULL, 0, false);
@@ -1041,33 +1254,101 @@ static void InterpolateSectors(uint8_t *work_ram, double fraction, const RenderI
     }
 }
 
-static void InterpolateObjects(uint8_t *work_ram, double fraction, const RenderInputs *inputs)
-{
-    if (!inputs->has_previous || !inputs->interpolation || fraction >= 1) return;
-    /* rloX/Y are 16.16; the renderer reads their signed integer words.
-     * Match slot identity and sector membership to avoid interpolating a
-     * recycled enemy/projectile or carrying an object across a sector list. */
-    /* Slot zero is the invisible single-player camera origin. */
-    for (unsigned i = 1; i < kMaxObjects; i++) {
-        const unsigned a = kObjects + i * kObjectSize;
-        if (ReadWord(inputs->ram, a) == 0xffff ||
-            ReadWord(inputs->previous_ram, a) == 0xffff ||
-            inputs->ram[a + 4] != inputs->previous_ram[a + 4] ||
-            inputs->ram[a + 5] != inputs->previous_ram[a + 5] ||
-            inputs->ram[a + 22] != inputs->previous_ram[a + 22])
-            continue;
-        static const unsigned coordinates[] = {8, 12, 14};
-        for (unsigned j = 0; j < 3; j++) {
-            const unsigned p = a + coordinates[j];
-            const int16_t old = (int16_t)ReadWord(inputs->previous_ram, p);
-            const int16_t now = (int16_t)ReadWord(inputs->ram, p);
-            if (abs((int)old - now) <= 256)
-                WriteWord(work_ram, p,
-                          (uint16_t)InterpolateCoordinate(old, now, fraction));
+/* Native BSP point-side query, on immutable map data. Presentation can cross
+ * a portal without leaving a projectile linked to the wrong sector. */
+static const uint8_t *PresentationMapBytes(const uint8_t *rom,size_t size,
+                                          unsigned bank,unsigned address,unsigned count) {
+    if(bank>=0x60 || address>65535 || count>65536-address ||
+       (bank<0x40 && count>0x8000-(address&0x7fff)))return NULL;
+    unsigned offset=DoomResolutionRomAddress(bank,address);
+    return offset<=size && count<=size-offset ? rom+offset : NULL;
+}
+static bool PresentationPointSector(const uint8_t *ram,const uint8_t *rom,size_t size,
+                                    int16_t x,int16_t y,unsigned *sector) {
+    if(!rom)return false;
+    unsigned count=ReadWord(ram,kSectorCount),base=ReadWord(ram,0x7c),node=ReadWord(ram,0x80);
+    unsigned bank=ram[0x7e],areas=ReadWord(ram,0x82);
+    if(!count || count>kMaxSectors || node>=0x8000)return false;
+    for(unsigned visits=0;visits<4096;visits++) {
+        const uint8_t *p=PresentationMapBytes(rom,size,bank,(base+node)&65535,28);
+        if(!p)return false;
+        int16_t dy=(int16_t)((uint16_t)y-ReadWord(p,0));
+        int16_t dx=(int16_t)((uint16_t)x-ReadWord(p,4));
+        uint32_t side=(uint32_t)((int32_t)(int16_t)ReadWord(p,2)*dy)-
+                      (uint32_t)((int32_t)(int16_t)ReadWord(p,6)*dx);
+        node=ReadWord(p,(side>>31)?26:16);
+        if(node&0x8000) {
+            p=PresentationMapBytes(rom,size,bank,(areas+node)&65535,4);
+            if(!p || p[3]>=count)return false;
+            *sector=p[3];return true;
         }
-        WriteWord(work_ram, a + 20,
-                  DoomInterpolateAngle(ReadWord(inputs->previous_ram, a + 20),
-                                       ReadWord(inputs->ram, a + 20), fraction));
+    }
+    return false;
+}
+static bool ProjectileType(unsigned type) {return type>=64 && type<=68;}
+static bool InterpolatedObjectPose(const uint8_t *now,const uint8_t *before,
+    const SuperFx *snapshot,unsigned object,double fraction,int16_t pose[3],unsigned *sector) {
+    if(ReadWord(now,object)==0xffff || ReadWord(before,object)==0xffff ||
+       now[object+5]!=before[object+5])return false;
+    bool projectile=ProjectileType(now[object+5]);
+    unsigned flags=now[object+4]^before[object+4];
+    /* The native first-flight speed flag is not an allocation change. A new
+     * projectile state (impact/explosion), however, is a hard endpoint. */
+    if((flags & (projectile ? ~1u : ~0u)) ||
+       (projectile && ReadWord(now,object+28)!=ReadWord(before,object+28)))return false;
+    bool crossing=now[object+22]!=before[object+22];
+    if(crossing && !projectile)return false;
+    static const unsigned offsets[]={8,12,14};
+    for(unsigned j=0;j<3;j++) {
+        int16_t a=(int16_t)ReadWord(before,object+offsets[j]);
+        int16_t b=(int16_t)ReadWord(now,object+offsets[j]);
+        if(projectile && abs((int)b-a)>256)return false;
+        pose[j]=abs((int)b-a)<=256 ? InterpolateCoordinate(a,b,fraction) : b;
+    }
+    *sector=now[object+22];
+    return !crossing || PresentationPointSector(now,snapshot->rom,snapshot->rom_size,
+                                               pose[0],pose[1],sector);
+}
+static bool PresentationLinkedObject(unsigned object) {
+    unsigned fixed=kObjects+kMaxObjects*kObjectSize;
+    return (object>=kObjects && object<fixed && (object-kObjects)%kObjectSize==0) ||
+           (object>=fixed && object<fixed+180*8 && (object-fixed)%8==0);
+}
+static bool RelinkPresentationObject(uint8_t *ram,unsigned object,unsigned sector) {
+    unsigned count=ReadWord(ram,kSectorCount),old=ram[object+22];
+    if(sector==old)return true;
+    if(!count || count>kMaxSectors || sector>=count || old>=count)return false;
+    unsigned next=ReadWord(ram,object),previous=ReadWord(ram,object+2);
+    unsigned old_head=kSectorData+old*kSectorSize+12;
+    unsigned new_head=kSectorData+sector*kSectorSize+12,head=ReadWord(ram,new_head);
+    if(next==object || previous==object || head==object ||
+       (next && (!PresentationLinkedObject(next) || ReadWord(ram,next+2)!=object)) ||
+       (previous && !PresentationLinkedObject(previous)) ||
+       ReadWord(ram,previous ? previous : old_head)!=object ||
+       (head && (!PresentationLinkedObject(head) || ReadWord(ram,head+2)!=0)))return false;
+    WriteWord(ram,previous ? previous : old_head,next);
+    if(next)WriteWord(ram,next+2,previous);
+    WriteWord(ram,object,head);WriteWord(ram,object+2,0);
+    if(head)WriteWord(ram,head+2,object);
+    WriteWord(ram,new_head,object);ram[object+22]=(uint8_t)sector;
+    return true;
+}
+static void InterpolateObjects(uint8_t *work_ram,double fraction,const RenderInputs *inputs)
+{
+    if(!inputs->has_previous || !inputs->interpolation || fraction>=1)return;
+    const unsigned camera_object=CameraObject(inputs->ram);
+    for(unsigned i=0;i<kMaxObjects;i++) {
+        unsigned object=kObjects+i*kObjectSize,sector;int16_t pose[3];
+        if(object==camera_object || !InterpolatedObjectPose(inputs->ram,inputs->previous_ram,
+            &inputs->snapshot,object,fraction,pose,&sector))continue;
+        /* Only the private replay's lists and pose are changed. Never move a
+         * native object or interpolate an unchecked sector membership. */
+        if(!RelinkPresentationObject(work_ram,object,sector))continue;
+        WriteWord(work_ram,object+8,(uint16_t)pose[0]);
+        WriteWord(work_ram,object+12,(uint16_t)pose[1]);
+        WriteWord(work_ram,object+14,(uint16_t)pose[2]);
+        WriteWord(work_ram,object+20,DoomInterpolateAngle(ReadWord(inputs->previous_ram,object+20),
+                                                       ReadWord(inputs->ram,object+20),fraction));
     }
 }
 
@@ -1090,26 +1371,15 @@ static uint64_t SceneKey(double fraction)
             key = (key ^ value) * 1099511628211ull;
         }
     }
-    for (unsigned i = 1; i < kMaxObjects; i++) {
-        const unsigned a = kObjects + i * kObjectSize;
-        if (ReadWord(s.ram, a) == 0xffff ||
-            ReadWord(s.previous_ram, a) == 0xffff ||
-            s.ram[a + 4] != s.previous_ram[a + 4] ||
-            s.ram[a + 5] != s.previous_ram[a + 5] ||
-            s.ram[a + 22] != s.previous_ram[a + 22])
-            continue;
-        static const unsigned components[] = {8, 12, 14};
-        for (unsigned j = 0; j < 3; j++) {
-            const unsigned p = a + components[j];
-            const int16_t before = (int16_t)ReadWord(s.previous_ram, p);
-            const int16_t now = (int16_t)ReadWord(s.ram, p);
-            const uint16_t value = abs((int)now - before) <= 256
-                ? (uint16_t)InterpolateCoordinate(before, now, fraction)
-                : (uint16_t)now;
-            key = (key ^ value) * 1099511628211ull;
-        }
-        key = (key ^ DoomInterpolateAngle(ReadWord(s.previous_ram, a + 20),
-            ReadWord(s.ram, a + 20), fraction)) * 1099511628211ull;
+    const unsigned camera_object=CameraObject(s.ram);
+    for(unsigned i=0;i<kMaxObjects;i++) {
+        unsigned object=kObjects+i*kObjectSize,sector;int16_t pose[3];
+        if(object==camera_object || !InterpolatedObjectPose(s.ram,s.previous_ram,&s.snapshot,
+            object,fraction,pose,&sector))continue;
+        for(unsigned j=0;j<3;j++)key=(key^(uint16_t)pose[j])*1099511628211ull;
+        key=(key^sector)*1099511628211ull;
+        key=(key^DoomInterpolateAngle(ReadWord(s.previous_ram,object+20),
+                                    ReadWord(s.ram,object+20),fraction))*1099511628211ull;
     }
     return key;
 }
@@ -1118,6 +1388,16 @@ static void SaveReplayFailure(const RenderJob *job)
 {
     static bool written;
     const char *path = getenv("DOOM_RENDER_FAILURE_DUMP");
+#ifdef DOOM_DIAGNOSTIC_BUILD
+    static bool snapshot_written;
+    const char *capture=getenv("DOOM_RENDER_SNAPSHOT_DUMP");
+    if(capture && *capture) {
+        const char *field=getenv("DOOM_RENDER_SNAPSHOT_FIELD");
+        if(snapshot_written || job->yaw || s.field<(unsigned)(field ? strtoul(field,NULL,10) : 1500))return;
+        path=capture;
+        snapshot_written=true;
+    }
+#endif
     if (written || !path || !*path) return;
     FILE *file = fopen(path, "wb");
     if (!file) return;
@@ -1166,6 +1446,51 @@ static void PrepareRenderJob(RenderJob *job)
     }
 }
 
+#ifndef DOOM_DIRECT_HOST_GEOMETRY_DEFAULT
+#define DOOM_DIRECT_HOST_GEOMETRY_DEFAULT 0
+#endif
+static bool DirectGeometryEnabled(void) {
+    const char *setting=getenv("DOOM_DIRECT_HOST_GEOMETRY");
+    return setting ? !strcmp(setting,"1") : DOOM_DIRECT_HOST_GEOMETRY_DEFAULT!=0;
+}
+/* Only the reduced centre job can take this path. RenderViews excludes
+ * live multiplayer, menus and automap, and retries the original three
+ * cameras when the scene cannot be reconstructed completely. */
+static bool PrepareHostGeometry(RenderJob *job, const SuperFx *snapshot, SuperFx *result) {
+    const Camera camera = job->camera;
+    const int yaw = job->yaw;
+    if (job->inputs.reduced_build > 1 && DirectGeometryEnabled() && job->inputs.widescreen &&
+        job->inputs.resolution_scale > 1 && !yaw && !job->inputs.snapshot_map && job->resolution_scene &&
+        snapshot->ram_size >= 0x10000 && snapshot->rom_size >= 0x200000) {
+        static const uint8_t sine_start[] = {0x00, 0x00, 0xc9, 0x00, 0x92, 0x01, 0x5b, 0x02};
+        static const uint8_t cosine_start[] = {0xff, 0x7f, 0xff, 0x7f, 0xfd, 0x7f, 0xfa, 0x7f};
+        static const uint8_t rotation_sine[] = {0xf0, 0xd1, 0xe4, 0x1e, 0x51, 0xef, 0xde, 0x3d};
+        static const uint8_t rotation_cosine[] = {0xf0, 0xd1, 0xe6, 0x1e, 0x51, 0xef, 0xde, 0x15};
+        if (!memcmp(snapshot->rom + 0xae4d1, sine_start, sizeof(sine_start)) &&
+            !memcmp(snapshot->rom + 0xae6d1, cosine_start, sizeof(cosine_start)) &&
+            !memcmp(snapshot->rom + 0x3c7b, rotation_sine, sizeof(rotation_sine)) &&
+            !memcmp(snapshot->rom + 0x3c87, rotation_cosine, sizeof(rotation_cosine))) {
+            unsigned off = (0x200 - ((camera.angle >> 6) << 1)) & 0x7fe;
+            WriteWord(job->ram, 0x0e, ReadWord(snapshot->rom, 0xae4d1 + off));
+            WriteWord(job->ram, 0x10, ReadWord(snapshot->rom, 0xae6d1 + off));
+            *result = *snapshot;
+            result->ram = job->ram;
+            DoomResolutionScene *scene = job->resolution_scene;
+            scene->count = scene->sprite_count = 0;
+            scene->rays_ready = false;
+            scene->ray_limit = 1.125;
+            scene->plane_scale = 0;
+            scene->view_z = camera.z;
+            scene->light_adjust = job->ram[0x67];
+            scene->invulnerable = ReadWord(job->ram, 0x40) != 0;
+            scene->sky2 = (ReadWord(job->ram, 0x7a) & 2) != 0;
+            memcpy(scene->sectors, job->ram + kSectorData, sizeof(scene->sectors));
+            return true;
+        }
+    }
+    return false;
+}
+
 static void ExecuteRenderJob(RenderJob *job)
 {
 #ifdef DOOM_PROFILE_RENDERER
@@ -1185,6 +1510,11 @@ static void ExecuteRenderJob(RenderJob *job)
         memset(job->objects, 0, DOOM_VIEW_WIDTH * DOOM_VIEW_HEIGHT);
     }
     SuperFx source = job->inputs.snapshot, result;
+    if(job->inputs.reduced_build>1) {
+        static const uint8_t build_stop[]={0x3d,0x98,0x01,0x00,0x01,0x00};
+        if(source.rom_size<0x4836 || memcmp(source.rom+0x4830,build_stop,sizeof(build_stop)))
+            job->inputs.reduced_build=0;
+    }
     if(job->inputs.snapshot_map)RestartPrivateTask(&source,kBsp);
     if (job->floors) {
         memset(job->floors, 0, DOOM_VIEW_WIDTH * DOOM_VIEW_HEIGHT * sizeof(uint16_t));
@@ -1203,44 +1533,57 @@ static void ExecuteRenderJob(RenderJob *job)
      * in the retail cartridge), stopping the build before floors are valid.
      * Keep that private player at its own presentation camera; world objects
      * and authentic simulation state remain independent. */
-    WriteWord(job->ram, kObjects + 8, (uint16_t)camera.x);
-    WriteWord(job->ram, kObjects + 12, (uint16_t)camera.y);
+    unsigned camera_object=CameraObject(job->ram);
+    WriteWord(job->ram, camera_object + 8, (uint16_t)camera.x);
+    WriteWord(job->ram, camera_object + 12, (uint16_t)camera.y);
     /* Positive screen yaw turns right; guest angles increase to the left. */
     WriteWord(job->ram, kViewAngle, (uint16_t)(camera.angle - yaw));
     if (yaw)
         WriteWord(job->ram, kMessageCount, 0); /* Keep messages on main view. */
-    if (!RunPrivateTask(job, &source, &result, 0xc835)) goto done;
-    if (job->resolution_scene) {
+    if (!PrepareHostGeometry(job, &source, &result)) {
+        if (!RunPrivateTask(job, &source, &result, 0xc835)) goto done;
+        if (job->resolution_scene) {
 #ifdef DOOM_PROFILE_RENDERER
-        const double metadata_start = RendererMilliseconds();
+            const double metadata_start = RendererMilliseconds();
 #endif
-        DoomResolutionCapture(job->resolution_scene, job->ram, result.ram_size,
-                              camera.z, result.rom, result.rom_size);
-        if(job->inputs.resolution_scale<=1)
-            DoomResolutionCaptureUv(job->resolution_scene, job->ram, result.ram_size, result.rom, result.rom_size);
-        DoomResolutionCaptureSpritesMode(job->resolution_scene, job->ram, result.ram_size, result.rom, result.rom_size, !job->inputs.native_sprites);
+            DoomResolutionCapture(job->resolution_scene, job->ram, result.ram_size,
+                                  camera.z, result.rom, result.rom_size);
+            if(job->inputs.resolution_scale<=1)
+                DoomResolutionCaptureUv(job->resolution_scene, job->ram, result.ram_size, result.rom, result.rom_size);
+            DoomResolutionCaptureSpritesMode(job->resolution_scene, job->ram, result.ram_size, result.rom, result.rom_size, !job->inputs.native_sprites);
 #ifdef DOOM_PROFILE_RENDERER
-        job->profile_metadata += RendererMilliseconds() - metadata_start;
+            job->profile_metadata += RendererMilliseconds() - metadata_start;
 #endif
+        }
     }
 
     /* High-resolution walls, planes and objects are sampled by the host.
      * Retain native BUILD and message/face stages, but avoid drawing the
      * same world a second time at 216x144. The override is a test oracle. */
-    static const uint8_t misc_a[]={0x3d,0xa0,0x10,0xe0,0x0b,0x0e,0x01};
+    static const uint8_t misc_a[]={0x3d,0xa0,0x10,0xe0,0x0b,0x0d,0x01};
     static const uint8_t misc_b[]={0x3d,0xa0,0x10,0xe0,0x0b,0x0e,0x01};
     static const uint8_t misc_c[]={0x3d,0xa0,0x10,0xe0,0x0b,0x19,0xd0};
-    bool host_world=job->inputs.resolution_scale>1 && job->resolution_scene &&
-        !getenv("DOOM_HIGHRES_NATIVE_DRAW") &&
+    /* Host-rendered widescreen retains the same native-draw test oracle.
+     * All BSP/BUILD and miscellaneous message/face tasks remain unchanged. */
+    const char *wide_host=getenv("DOOM_WIDE_HOST_DRAW");
+    bool host_world=(job->inputs.resolution_scale>1 ||
+        (job->inputs.widescreen && (!wide_host || !strcmp(wide_host,"1")))) && job->resolution_scene &&
+        (!getenv("DOOM_HIGHRES_NATIVE_DRAW") || job->inputs.reduced_build) &&
         !memcmp(result.rom+(kMiscA&0x7fff),misc_a,sizeof(misc_a)) &&
         !memcmp(result.rom+(kMiscB&0x7fff),misc_b,sizeof(misc_b)) &&
         !memcmp(result.rom+(kMiscC&0x7fff),misc_c,sizeof(misc_c));
+    job->host_world=host_world;
     if(host_world)job->resolution_scene->sky2=(ReadWord(job->ram,0x7a)&2)!=0;
 
     static const unsigned tasks[] = {kDrawA, kBuildB, kDrawB,
                                      kBuildC, kDrawC};
     static const unsigned stops[] = {0xe528, 0xc835, 0xe549, 0xc835, 0xe570};
     for (unsigned i = 0; i < sizeof(tasks) / sizeof(tasks[0]); i++) {
+        /* The host samples the full recovered world and its own complete
+         * sprite list. B/C only trace the other native-resolution strips;
+         * their message/face tasks below are still run independently. */
+        if(host_world && job->inputs.reduced_build &&
+           (tasks[i]==kBuildB || tasks[i]==kBuildC))continue;
         source = result;
         /* The replay API requires source RAM and destination RAM to be
          * distinct. Registers/cache stay in source; the RAM seed is the
@@ -1285,6 +1628,12 @@ static void MergeRenderJob(const RenderJob *job)
     /* Worker results, metrics and diagnostic files are published only after
      * all private cameras have joined. No worker writes renderer history. */
     s.stats.replay_instructions += job->instructions;
+    if(getenv("DOOM_RENDER_PHASE_TIMING")) {
+        static unsigned jobs,host_jobs;
+        jobs++;host_jobs+=job->host_world;
+        if(jobs%360==0)fprintf(stderr,"[doom-host-draw] jobs=%u bypassed=%u\n",jobs,host_jobs);
+    }
+
 #ifdef DOOM_PROFILE_RENDERER
     s.stats.profile_jobs++;
     s.stats.profile_job_ms += job->profile_total;
@@ -1292,6 +1641,16 @@ static void MergeRenderJob(const RenderJob *job)
     s.stats.profile_draw_ms += job->profile_draw;
     s.stats.profile_metadata_ms += job->profile_metadata;
     s.stats.profile_decode_ms += job->profile_decode;
+#ifdef DOOM_REPLAY_PROFILE
+    if(s.stats.profile_jobs%360==0) {
+        double jobs=(double)s.stats.profile_jobs;
+        fprintf(stderr,"[doom-replay-profile] jobs=%llu total_ms=%.6f build_ms=%.6f draw_ms=%.6f metadata_ms=%.6f decode_ms=%.6f\n",
+            (unsigned long long)s.stats.profile_jobs,s.stats.profile_job_ms/jobs,
+            s.stats.profile_build_ms/jobs,s.stats.profile_draw_ms/jobs,
+            s.stats.profile_metadata_ms/jobs,s.stats.profile_decode_ms/jobs);
+    }
+#endif
+
 #endif
     if (job->success) s.stats.camera_passes++;
     else {
@@ -1302,27 +1661,46 @@ static void MergeRenderJob(const RenderJob *job)
 }
 
 static bool RenderCameraInto(Camera camera, double fraction, int yaw,
-                              uint8_t *picture, uint8_t *ram)
+                              uint8_t *picture, uint8_t *ram, bool wide)
 {
     RenderJob job = {0};
     job.camera = camera; job.fraction = fraction; job.yaw = yaw;
     job.picture = picture; job.ram = ram;
-    if (yaw) {
+    if (yaw
+#ifdef DOOM_SINGLE_VIEW_PROBE
+        || getenv("DOOM_SINGLE_VIEW_NATIVE_ORACLE")
+#endif
+    ) {
         const unsigned view = picture == s.pictures[1] ? 1 : 2;
-        job.floors = s.floors[view];
-        job.floor_used = s.floor_used[view];
+        const unsigned capture_view=yaw ? view : 0;
+        job.floors = s.floors[capture_view];
+        job.floor_used = s.floor_used[capture_view];
     }
     PrepareRenderJob(&job);
+    job.inputs.widescreen=wide;
     ExecuteRenderJob(&job);
     MergeRenderJob(&job);
     return job.success;
 }
 
 static bool RenderCamera(Camera camera, double fraction, int yaw,
-                          uint8_t *picture)
+                          uint8_t *picture, bool wide)
 {
-    return RenderCameraInto(camera, fraction, yaw, picture, s.work_ram);
+    return RenderCameraInto(camera, fraction, yaw, picture, s.work_ram, wide);
 }
+
+#if defined(DOOM_SINGLE_VIEW_EXPERIMENT) || defined(DOOM_SINGLE_VIEW_PROBE)
+#include "doom_single_view.inc"
+#endif
+
+#if defined(DOOM_SINGLE_VIEW_EXPERIMENT) || defined(DOOM_SINGLE_VIEW_PROBE)
+static bool RenderSingleViewCamera(Camera camera,double fraction,unsigned reduced) {
+    RenderJob job={0};job.camera=camera;job.fraction=fraction;
+    job.picture=s.pictures[0];job.ram=s.work_ram;
+    PrepareRenderJob(&job);job.inputs.widescreen=true;job.inputs.reduced_build=reduced;
+    ExecuteRenderJob(&job);MergeRenderJob(&job);return job.success;
+}
+#endif
 
 #ifndef DOOM_RENDERER_SYNCHRONOUS
 static int RenderWorkerMain(void *context)
@@ -1383,6 +1761,56 @@ static bool RenderViews(Camera camera, double fraction, bool wide)
 {
     s.resolution_cache_valid=false;
     s.geometry_ready=false;
+    bool center_already_rendered=false;
+#ifdef DOOM_SINGLE_VIEW_EXPERIMENT
+    const char *reference=getenv("DOOM_THREE_VIEW_REFERENCE");
+    if(wide && s.resolution_scale>1 && s.configured_width>=256 && !s.match_view &&
+       !s.snapshot_map && !NativeMenu() && !DoomMusicBusy() &&
+       !(reference && !strcmp(reference,"1"))) {
+        DoomResolutionSprite native_center[28];unsigned native_count=0;
+        const char *reduced_setting=getenv("DOOM_SINGLE_VIEW_REDUCED_BUILD");
+        unsigned reduced=reduced_setting ? (unsigned)strtoul(reduced_setting,NULL,10) : 2;
+        if(reduced>2 || getenv("DOOM_HIGHRES_NATIVE_DRAW"))reduced=0;
+        memset(s.resolution_scenes[0].sprites,0,sizeof(s.resolution_scenes[0].sprites));
+        center_already_rendered=RenderSingleViewCamera(camera,fraction,reduced);
+        if(center_already_rendered) {
+            native_count=s.resolution_scenes[0].sprite_count;
+            if(native_count>28)center_already_rendered=false;
+            else memcpy(native_center,s.resolution_scenes[0].sprites,native_count*sizeof(*native_center));
+        }
+        if(center_already_rendered &&
+           SingleViewCollectSprites(&s.resolution_scenes[0],s.work_ram,s.snapshot.rom,
+               s.snapshot.rom_size,(s.configured_width-2.0*kNativeViewX)/2)) {
+            s.resolution_scenes[1].count=s.resolution_scenes[2].count=0;
+            s.resolution_scenes[1].sprite_count=s.resolution_scenes[2].sprite_count=0;
+            DoomResolutionMergeViews(&s.geometry_scene,s.resolution_scenes,s.work_ram,
+                s.snapshot.rom,s.snapshot.rom_size);
+            unsigned unsupported=0;
+            s.stats.recovered_edges=DoomResolutionRecoverEdgesChecked(&s.geometry_scene,
+                s.resolution_scenes,s.work_ram,s.snapshot.rom,s.snapshot.rom_size,&unsupported);
+            if(s.geometry_scene.count>=DOOM_RES_SEGMENTS)unsupported++;
+#ifdef DOOM_DIAGNOSTIC_BUILD
+            if(getenv("DOOM_SINGLE_VIEW_TEST_FORCE_FALLBACK"))unsupported++;
+#endif
+            if(!unsupported) {
+                /* The native source puts LightAdjust at $67, immediately
+                 * before AutoMapScale. Keep its lighting with this camera. */
+                s.geometry_scene.light_adjust=s.work_ram[0x67];
+                DoomResolutionPrepareRays(&s.geometry_scene);
+                s.geometry_ready=true;s.stats.single_view_passes++;return true;
+            }
+        }
+        /* Unsupported assets/capacity stay on the complete reference path;
+         * never publish a partially discovered world. */
+        s.stats.single_view_fallbacks++;s.geometry_ready=false;
+        if(reduced)center_already_rendered=false; /* reference needs all native strip records */
+        for(unsigned i=0;i<3;i++)memset(s.resolution_scenes[i].sprites,0,sizeof(s.resolution_scenes[i].sprites));
+        if(center_already_rendered) {
+            s.resolution_scenes[0].sprite_count=native_count;
+            memcpy(s.resolution_scenes[0].sprites,native_center,native_count*sizeof(*native_center));
+        }
+    }
+#endif
     if (!NeedsResolutionScene()) {
         for (unsigned i = 0; i < 3; i++) {
             s.resolution_scenes[i].count = 0;
@@ -1392,7 +1820,7 @@ static bool RenderViews(Camera camera, double fraction, bool wide)
     if (!wide) {
         s.resolution_scenes[1].count=s.resolution_scenes[2].count=0;
         s.resolution_scenes[1].sprite_count=s.resolution_scenes[2].sprite_count=0;
-        return RenderCamera(camera, fraction, 0, s.pictures[0]);
+        return RenderCamera(camera, fraction, 0, s.pictures[0], false);
     }
     for (unsigned i = 0; i < 2; i++) {
         if (!s.side_ram[i]) s.side_ram[i] = malloc(s.snapshot.ram_size);
@@ -1413,15 +1841,21 @@ static bool RenderViews(Camera camera, double fraction, bool wide)
             job->floors = s.floors[i + 1];
             job->floor_used = s.floor_used[i + 1];
             PrepareRenderJob(job);
+            job->inputs.widescreen=wide;
             DoomSignalSemaphore(s.workers[i].request);
         }
         RenderJob center = {0};
         center.camera = camera; center.fraction = fraction;
         center.picture = s.pictures[0]; center.ram = s.work_ram;
         PrepareRenderJob(&center);
-        ExecuteRenderJob(&center);
+        center.inputs.widescreen=wide;
+#ifdef DOOM_DIAGNOSTIC_BUILD
+        if(getenv("DOOM_RENDER_SNAPSHOT_DUMP"))SaveReplayFailure(&center);
+#endif
+        if(!center_already_rendered)ExecuteRenderJob(&center);
+        else center.success=true;
         for (unsigned i = 0; i < 2; i++) DoomWaitSemaphore(s.workers[i].done);
-        MergeRenderJob(&center);
+        if(!center_already_rendered)MergeRenderJob(&center);
         bool success = center.success;
         for (unsigned i = 0; i < 2; i++) {
             MergeRenderJob(&s.workers[i].job);
@@ -1431,12 +1865,13 @@ static bool RenderViews(Camera camera, double fraction, bool wide)
     }
 #endif
     /* Platforms without worker resources retain the same isolated renderer. */
-    return RenderCamera(camera, fraction, 0, s.pictures[0]) &&
-        RenderCameraInto(camera, fraction, -0x2000, s.pictures[1], s.side_ram[0]) &&
-        RenderCameraInto(camera, fraction, 0x2000, s.pictures[2], s.side_ram[1]);
+    return (center_already_rendered || RenderCamera(camera, fraction, 0, s.pictures[0], wide)) &&
+        RenderCameraInto(camera, fraction, -0x2000, s.pictures[1], s.side_ram[0], wide) &&
+        RenderCameraInto(camera, fraction, 0x2000, s.pictures[2], s.side_ram[1], wide);
 }
 
 #include "doom_async_renderer.inc"
+#include "doom_async_triplet.inc"
 
 static bool ColorWindowAt(const Ppu *ppu, unsigned x)
 {
@@ -1558,22 +1993,8 @@ void DoomRendererObserveLine(const Ppu *ppu, unsigned line, void *context)
     const bool math = !WindowCondition(PPU_preventMathMode(ppu), inside) &&
         (PPU_mathEnabled(ppu) & 1);
     const bool half = math && PPU_halfColor(ppu) && !PPU_addSubscreen(ppu);
-    for (unsigned i = 0; i < 256; i++) {
-        const unsigned color = ppu->cgram[i];
-        uint32_t pixel = 0xff000000u;
-        for (unsigned component = 0; component < 3; component++) {
-            int value = clip ? 0 : (color >> (component * 5)) & 31;
-            if (math) {
-                const int other = (ppu->fixedColor >> (component * 5)) & 31;
-                value += PPU_subtractColor(ppu) ? -other : other;
-                if (value < 0) value = 0;
-                if (half) value /= 2;
-                if (value > 31) value = 31;
-            }
-            pixel |= (uint32_t)ppu->brightnessMult[value] << (16 - component * 8);
-        }
-        s.palettes[row][i] = pixel;
-    }
+    DoomWorldPaletteResolve(&s.world_palette_cache,ppu->cgram,ppu->brightnessMult,
+        ppu->fixedColor,clip,math,half,PPU_subtractColor(ppu),s.palettes[row]);
 }
 
 static void BuildProjectionMap(unsigned width, bool wide,
@@ -1643,9 +2064,17 @@ static void BuildFloorShading(void)
     }
 }
 
+static double PresentationTime(float alpha) {
+    return s.field+(isfinite(alpha) ? fmax(0,fmin(1,alpha)) : 0);
+}
+static double WorldFraction(float alpha) {
+    return fmax(0,fmin(1,(PresentationTime(alpha)-s.interpolation_start)/s.interval));
+}
+
 bool DoomRendererDraw(Ppu *ppu, uint8_t *dst, size_t pitch,
                       unsigned width, unsigned height, float alpha)
 {
+    s.triplet_presented=false;
     if (!Gameplay(ppu) || !dst || width < 256 || width > kPpuBufWidth ||
         pitch < width * sizeof(uint32_t) ||
         height < kNativeViewY + DOOM_VIEW_HEIGHT)
@@ -1660,11 +2089,7 @@ bool DoomRendererDraw(Ppu *ppu, uint8_t *dst, size_t pitch,
 
     double fraction = 1;
     if (!NativeMenu() && s.interpolation && s.has_previous && s.interval) {
-        const double phase = s.field >= s.captured_field
-            ? (double)(s.field - s.captured_field) : 0;
-        fraction = (phase + (isfinite(alpha) ? fmax(0, fmin(1, alpha)) : 0)) /
-                   s.interval;
-        fraction = fmax(0, fmin(1, fraction));
+        fraction=WorldFraction(alpha);
     }
     Camera camera = s.current;
     if (fraction < 1) {
@@ -1681,7 +2106,11 @@ bool DoomRendererDraw(Ppu *ppu, uint8_t *dst, size_t pitch,
     const bool wide = s.widescreen && width > 256;
     bool used_async = false;
 #ifndef DOOM_RENDERER_SYNCHRONOUS
-    if (AsyncRequested() && !s.widescreen && s.resolution_scale <= 1 &&
+    if (TripletRequested() && wide && s.resolution_scale>1 && !s.match_view &&
+        s.interpolation && !s.snapshot_map && !NativeMenu() && !DoomMusicBusy()) {
+        used_async=RenderTriplet(camera,fraction,scene_key);
+        s.triplet_presented=used_async;
+    } else if (AsyncRequested() && !s.widescreen && s.resolution_scale <= 1 &&
         s.interpolation && !s.snapshot_map && !NativeMenu()) {
         bool available;
         used_async = RenderAsync(camera, fraction, scene_key, &available);
@@ -1693,7 +2122,10 @@ bool DoomRendererDraw(Ppu *ppu, uint8_t *dst, size_t pitch,
           s.cached_generation == s.generation &&
           memcmp(&s.cached_camera, &camera, sizeof(camera)) == 0 &&
           s.cached_scene_key == scene_key)) {
-        if (!RenderViews(camera, fraction, wide)) {
+        double phase_start=RenderPhaseStart();
+        bool rendered=RenderViews(camera, fraction, wide);
+        RenderPhaseEnd(0,phase_start);
+        if (!rendered) {
             s.stats.failures++;
             s.has_presented = s.cached = false;
             return false;
@@ -1708,8 +2140,13 @@ bool DoomRendererDraw(Ppu *ppu, uint8_t *dst, size_t pitch,
     } else {
         s.stats.cache_hits++;
     }
+#ifndef DOOM_RENDERER_SYNCHRONOUS
+    if(TripletRequested() && wide && s.resolution_scale>1 && s.interpolation && !s.match_view &&
+       !s.snapshot_map && !NativeMenu() && !DoomMusicBusy())SeedTriplet(camera,scene_key);
+#endif
     }
     s.has_presented = true;
+    s.presented_time=PresentationTime(alpha);
     if(s.snapshot_map && fraction<1)s.stats.automap_world_interpolated_presentations++;
     if(s.resolution_scale>1)return true;
 
@@ -1744,7 +2181,7 @@ bool DoomRendererDraw(Ppu *ppu, uint8_t *dst, size_t pitch,
     }
     if ((wide || DoomRotationsEnabled()) && s.resolution_scale <= 1)
         DoomRendererDrawResolution(dst, pitch, width, 1);
-    if (s.resolution_scale <= 1 && !s.look_enabled)
+    if (s.resolution_scale <= 1 && !s.look_enabled && !DoomRendererMirrorActive())
         DoomRendererDrawWeapon(ppu, dst, pitch, width, height, alpha, true);
     return true;
 }
@@ -1832,10 +2269,13 @@ void DoomRendererReset(void)
     s.fx = NULL;
     s.rom_identity = s.ram_identity = NULL;
     s.hook_installed = s.supported = false;
+    s.native_overlay=false;s.native_map_always=false;s.transparent_map=s.transparent_map_requested;
+    s.match_view=s.mirror=false;
     s.map_hooks=s.snapshot_map=s.map_recording=s.map_pending_valid=false;
     s.map_current.valid=s.map_presented.valid=false;
     s.has_snapshot = s.has_previous = s.has_presented = s.cached = false;
     s.field = s.captured_field = 0;
+    s.interpolation_start=s.presented_time=0;
     s.weapon_layout_address = UINT_MAX;
     s.interval = 4;
     s.generation++;
@@ -1864,14 +2304,43 @@ void DoomRendererGetStats(DoomRendererStats *out)
     }
     out->automap_active=MapActive();out->automap_transparent=s.transparent_map;
     out->resolution_segments = s.resolution_scenes[0].count;
+    /* Direct host geometry can leave the native centre metadata empty.
+     * Report its prepared scene for diagnostics without changing drawing. */
+    if(!out->resolution_segments && s.cached && s.geometry_ready)
+        out->resolution_segments=s.geometry_scene.count;
     out->weapon_translucent = s.weapon_translucent;
     out->snapshot_interval = s.interval;
+    out->captured_field=s.captured_field;
+    out->native_x=s.current.x;out->native_y=s.current.y;out->native_z=s.current.z;
+    out->native_angle=s.current.angle;
+    out->scene_identity=s.has_snapshot && s.ram
+        ? ReadWord(s.ram,kLevelIdentity)|((uint32_t)ReadWord(s.ram,kLevelIdentity+2)<<16) : 0;
+    Camera view=s.has_presented ? s.cached_camera : s.current;
+    out->view_x=view.x;out->view_y=view.y;out->view_z=view.z;out->view_angle=view.angle;
+    out->side_segments[0]=s.resolution_scenes[1].count;
+    out->side_segments[1]=s.resolution_scenes[2].count;
     out->supported = s.supported;
     out->has_snapshot = s.has_snapshot;
     out->look_offset=DoomRendererLookOffset();out->requested_look_offset=s.requested_horizon_offset;
+    out->background_triplet=false;out->world_pose_age_ms=0;
+    out->world_pose_lead_ms=out->world_pose_error_units=out->world_yaw_error_degrees=0;
+#ifndef DOOM_RENDERER_SYNCHRONOUS
+#if defined(DOOM_TRIPLET_RESEARCH) || defined(DOOM_REPLAY_PARALLEL)
+    out->background_triplet=s.triplet_presented && TripletRequested() && triplet_renderer.have_picture &&
+        s.widescreen && s.resolution_scale>1 && !NativeMenu() && !DoomMusicBusy();
+    if(out->background_triplet) {
+        out->world_pose_age_ms=fmax(0,1000*(TripletNow()-triplet_renderer.published_request));
+        out->world_pose_lead_ms=triplet_renderer.published_lead_ms;
+        out->world_pose_error_units=hypot((double)triplet_renderer.desired_camera.x-view.x,
+            (double)triplet_renderer.desired_camera.y-view.y);
+        out->world_yaw_error_degrees=fabs((int16_t)(uint16_t)(triplet_renderer.desired_camera.angle-view.angle))*360.0/65536;
+    }
+#endif
+#endif
 }
 
 void DoomRendererSetTransparentMap(bool enabled) {
+    s.transparent_map_requested=enabled;enabled|=s.native_overlay;
     if(s.transparent_map!=enabled) {
         s.transparent_map=enabled;s.cached=false;s.has_snapshot=false;
     }
@@ -1882,8 +2351,8 @@ bool DoomRendererAutomapOverlay(void) {
 bool DoomRendererTransitionPending(void) {
     if(!s.supported || !s.has_snapshot || !s.fx || !g_snes || !g_snes->ram ||
        memcmp(s.ram+kLevelIdentity,s.fx->ram+kLevelIdentity,4))return false;
-    bool map=ReadWord(s.fx->ram,kAutoMap)!=0;
-    if(map && (s.interpolation || s.resolution_scale>1 || s.transparent_map) &&
+    bool map=MapActive();
+    if(map && (s.interpolation || s.resolution_scale>1 || s.transparent_map || DoomRendererMirrorActive()) &&
        !s.map_current.valid)return true;
     if(!map && !(g_snes->ram[0x2c]&0x40) && !NativeMenu())return true;
     if(!map && !NativeMenu() &&
@@ -1892,7 +2361,7 @@ bool DoomRendererTransitionPending(void) {
     return !visible;
 }
 bool DoomRendererDrawAutomap(uint8_t *dst,size_t pitch,unsigned width,unsigned scale,float alpha,bool world) {
-    if(!MapActive() || !s.map_current.valid || !(s.interpolation || scale>1 || s.transparent_map) ||
+    if(!MapActive() || !s.map_current.valid || !(s.interpolation || scale>1 || s.transparent_map || DoomRendererMirrorActive()) ||
        !dst || !scale || scale>4 || width<256 || width>kPpuBufWidth || pitch<width*scale*4)return false;
     bool visible=false;for(unsigned y=0;y<144;y++)visible|=s.visible_rows[y];
     if(!visible)return false;
@@ -1911,13 +2380,13 @@ bool DoomRendererDrawAutomap(uint8_t *dst,size_t pitch,unsigned width,unsigned s
         for(unsigned i=0;i<s.map_previous.count;i++) {
             const DoomMapLine *line=&s.map_previous.lines[i];
             unsigned index=(unsigned)(line->object-kObjects)/kObjectSize;
-            if(line->object>=kObjects && index<kMaxObjects && line->edge<3 && line->color==0x73)
+            if(line->object>=kObjects && index<kMaxObjects && line->edge<3)
                 previous_line[index][line->edge]=(int)i;
         }
         for(unsigned i=0;i<s.map_current.count;i++) {
             DoomMapLine *line=&s.map_presented.lines[i];
             unsigned index=(unsigned)(line->object-kObjects)/kObjectSize;
-            if(line->color!=0x73 || line->object<kObjects || index>=kMaxObjects || line->edge>=3)continue;
+            if(line->object<kObjects || index>=kMaxObjects || line->edge>=3)continue;
             int old=previous_line[index][line->edge];if(old<0)continue;
             const DoomMapLine *before=&s.map_previous.lines[old];
             if(before->object!=line->object || before->object_type!=line->object_type)continue;
@@ -1930,7 +2399,7 @@ bool DoomRendererDrawAutomap(uint8_t *dst,size_t pitch,unsigned width,unsigned s
         }
     }
     DoomMapRaster(&s.map_presented,s.map_presented.pose,dst,pitch,width,scale,
-        s.transparent_map && world,s.palettes,s.visible_rows);
+        s.transparent_map && world,DoomRendererMirrorActive(),s.palettes,s.visible_rows);
     s.stats.automap_draws++;
     return true;
 }
@@ -2039,7 +2508,7 @@ static void DrawResolutionRange(uint8_t *dst,size_t pitch,unsigned width,unsigne
             s.cached_camera.angle, rx, geometry==scene ? (sx - 108) / DOOM_FOCAL : rx/DOOM_FOCAL,
             geometry==scene ? ratio : 1,
             x, scale, dst, pitch, s.palettes, raster_rows, depths,true);
-        if (scale > 1 || DoomRotationsEnabled() || (wide && view != 0))
+        if (scale > 1 || DoomRotationsEnabled() || wide)
             DoomResolutionSprites(wide ? &s.geometry_scene : scene, s.snapshot.rom, s.snapshot.rom_size,
                 wide ? rx / DOOM_FOCAL : (sx - 108) / DOOM_FOCAL,
                 wide ? 1 : ratio, x, scale, dst, pitch,
@@ -2080,9 +2549,8 @@ static bool DrawResolution(uint8_t *dst, size_t pitch,
         for(unsigned y=0;y<DOOM_VIEW_HEIGHT*scale;y++)
             if(s.visible_rows[y/scale])memcpy(dst+(y+kNativeViewY*scale)*pitch+x0*scale*4,
                 s.resolution_cache+y*row_bytes,row_bytes);
-        /* Native central sprites are deliberately absent from the world
-         * cache. Compose them on hits too, otherwise repeated interpolated
-         * presentations alternate between visible sprites and bare world. */
+        /* Widescreen caches sprites in the common camera too. The native
+         * overlay below is used only for the original 4:3 projection. */
         goto native_overlay;
     }
     if(complete_world) {
@@ -2145,23 +2613,26 @@ static bool DrawResolution(uint8_t *dst, size_t pitch,
             DoomResolutionPreparePlanes(&s.resolution_scenes[view],scale);
         }
     }
+    /* Workers read this window only after dispatch and before the join. */
+    DoomWallRowsBegin(s.palettes, s.visible_rows);
 #ifndef DOOM_RENDERER_SYNCHRONOUS
-    if(complete_world && EnsureWorkers()) {
-        unsigned first=x0*scale,last=x1*scale;
+    if(complete_world && !TripletBusy() && EnsureWorkers()) {
+        unsigned first=x0*scale,last=x1*scale,parts=ResolutionRasterParts();
         /* Keep low-detail column pairs intact at worker boundaries. */
-        for(unsigned i=0;i<2;i++) {
+        for(unsigned i=0;i+1<parts;i++) {
             RenderWorker *worker=&s.workers[i];
             worker->raster=true;worker->dst=dst;worker->pitch=pitch;
             worker->width=width;worker->scale=scale;
-            worker->first=ResolutionRasterSplit(first,last,i,wide,scale);
-            worker->last=ResolutionRasterSplit(first,last,i+1,wide,scale);
+            worker->first=ResolutionRasterSplit(first,last,i,wide,scale,parts);
+            worker->last=ResolutionRasterSplit(first,last,i+1,wide,scale,parts);
             DoomSignalSemaphore(worker->request);
         }
-        DrawResolutionRange(dst,pitch,width,scale,ResolutionRasterSplit(first,last,2,wide,scale),last,wide);
-        for(unsigned i=0;i<2;i++)DoomWaitSemaphore(s.workers[i].done);
+        DrawResolutionRange(dst,pitch,width,scale,ResolutionRasterSplit(first,last,parts-1,wide,scale,parts),last,wide);
+        for(unsigned i=0;i+1<parts;i++)DoomWaitSemaphore(s.workers[i].done);
     } else
 #endif
         DrawResolutionRange(dst,pitch,width,scale,x0*scale,x1*scale,wide);
+    DoomWallRowsEnd();
     if(complete_world) {
         size_t bytes=row_bytes*DOOM_VIEW_HEIGHT*scale;
         if(s.resolution_cache_capacity<bytes) {
@@ -2180,7 +2651,7 @@ static bool DrawResolution(uint8_t *dst, size_t pitch,
         }
     }
 native_overlay:
-    if (scale == 1 && !DoomRotationsEnabled()) {
+    if (scale == 1 && !wide && !DoomRotationsEnabled()) {
         /* Low-resolution mouse look translates the native Super FX image.
          * Keep its object size, rounding, column duplication and transparent
          * texels instead of reconstructing billboards with continuous math.
@@ -2196,9 +2667,6 @@ native_overlay:
                 unsigned picture = s.map_picture[x];
                 unsigned offset = s.map_y[source_y][x] * DOOM_VIEW_WIDTH + s.map_x[x];
                 if(picture==0 && s.message_pixels[offset])continue;
-                /* In widescreen, retain only original central sprite pixels.
-                 * World geometry and side sprites use the common projection. */
-                if (wide && (picture != 0 || !s.object_pixels[0][offset])) continue;
                 line[x] = s.palettes[y][s.pictures[picture][offset]];
             }
         }
@@ -2211,10 +2679,13 @@ bool DoomRendererDrawResolution(uint8_t *dst, size_t pitch, unsigned width, unsi
 #ifdef DOOM_PROFILE_RENDERER
     const double start = RendererMilliseconds();
 #endif
+    double phase_start=RenderPhaseStart();
     const bool result = DrawResolution(dst, pitch, width, scale);
+    RenderPhaseEnd(1,phase_start);
 #ifdef DOOM_PROFILE_RENDERER
     s.stats.profile_raster_calls++;
     s.stats.profile_raster_ms += RendererMilliseconds() - start;
 #endif
     return result;
 }
+

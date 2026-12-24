@@ -17,7 +17,7 @@ void DoomMusicBeforeFrame(int enabled) {(void)enabled;}
 int snes_mod_runtime_feature_enabled_c(const char *p,const char *f) {
     CHECK(!strcmp(p,"doom.cheats") && !strcmp(f,"keyboard-cheats"));return selected;
 }
-int snes_mod_register_activation_plugin(const char *id,SNESModActivationCallback cb) {
+int snes_mod_register_single_player_plugin(const char *id,SNESModActivationCallback cb) {
     CHECK(!strcmp(id,"doom.cheats.keyboard") && cb);return 1;
 }
 int snes_mod_register_reset_callback(SNESModActivationCallback cb) { CHECK(cb);return 1; }
@@ -243,6 +243,27 @@ int main(int argc,char **argv) {
     field+=13;Type("IDDQD");CHECK(!pending);
     Command(fx,"IDDQD");CHECK(god);
     Command(fx,"IDDT");CHECK(map_mode==1);
+    Type("IDCLIP");CHECK(pending);
+    DoomCheatsSetMultiplayer(1);
+    CHECK(!fx->pc_hook_count && !god && !clip && !map_mode && !length && !pending && !enabled);
+    CHECK(Word(fx,0x36)!=0xe8b8 && !ram[0x46] && selected==1);
+    uint8_t frozen[65536];memcpy(frozen,ram,sizeof(frozen));
+    CHECK(superfx_set_pc_hook(fx,0x8184,PickupDrop,NULL));
+    unsigned prior_music=music_requests;
+    for(unsigned i=0;i<3;i++) {
+        static const char *codes[]={"IDDQD","IDKFA","IDFA","IDCLIP","IDDT","IDCHOPPERS",
+            "IDBEHOLDR","IDBEHOLDI","IDBEHOLDV","IDBEHOLDA","IDBEHOLDL","IDBEHOLDS",
+            "IDCLEV21","IDMUS12"};
+        DoomCheatsBeforeFrame();
+        for(unsigned j=0;j<sizeof(codes)/sizeof(codes[0]);j++)Command(fx,codes[j]);
+    }
+    CHECK(music_requests==prior_music && !enabled && !map_mode && !length);
+    CHECK(!memcmp(frozen,ram,sizeof(frozen)) && !god && !clip && !pending && fx->pc_hook_count==1);
+    CHECK(superfx_set_pc_hook(fx,0x8184,NULL,NULL));
+    DoomCheatsSetMultiplayer(0);DoomCheatsBeforeFrame();CHECK(fx->pc_hook_count==9 && enabled);
+    DoomCheatsBeforeFrame();
+    Command(fx,"IDDQD");CHECK(god);Command(fx,"IDDQD");CHECK(!god);
+    puts("Multiplayer policy: active/pending cheats cleared, codes and warps rejected, engine hook preserved, single-player preference restored");
     selected=0;DoomCheatsBeforeFrame();CHECK(!fx->pc_hook_count && !god && !clip);
     CHECK(Word(fx,0x36)!=0xe8b8 && !ram[0x46]);
     selected=1;rom[0x501]^=1;DoomCheatsBeforeFrame();CHECK(!fx->pc_hook_count);

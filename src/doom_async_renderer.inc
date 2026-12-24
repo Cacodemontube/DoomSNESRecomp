@@ -87,6 +87,7 @@ static int AsyncRendererMain(void *unused)
 
 static void InvalidateAsyncPicture(void)
 {
+    InvalidateTripletPicture();
     async_renderer.epoch++;
     async_renderer.have_picture = false;
     async_renderer.last_progress = 0;
@@ -94,6 +95,7 @@ static void InvalidateAsyncPicture(void)
 
 static void StopAsyncRenderer(void)
 {
+    StopTripletRenderer();
     if (async_renderer.thread) {
         AsyncSetStop(&async_renderer.shutdown, 1);
         DoomSignalSemaphore(async_renderer.request);

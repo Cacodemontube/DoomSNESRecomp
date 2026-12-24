@@ -3,6 +3,7 @@
 #include "host_main.h"
 
 void DoomPresentationReset(void);
+void DoomPresentationSetMultiplayer(int active,int local_mirror);
 void DoomPresentationBeforeFrame(void);
 void DoomPresentationPrepare(int drawable_w, int drawable_h, int *width, int *height);
 void DoomPresentationBegin(unsigned number);

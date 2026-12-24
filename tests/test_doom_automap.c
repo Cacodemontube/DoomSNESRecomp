@@ -35,7 +35,7 @@ int main(void) {
         memset(allocation,0x5a,pitch*height+64);uint8_t *dst=allocation+32;
         for(unsigned row=0;row<height;row++)for(unsigned col=0;col<width*scale;col++)
             ((uint32_t*)(dst+row*pitch))[col]=0xff808080;
-        DoomMapRaster(frame,(DoomMapPose){0,0,0,0.25},dst,pitch,width,scale,false,palettes,visible);
+        DoomMapRaster(frame,(DoomMapPose){0,0,0,0.25},dst,pitch,width,scale,false,false,palettes,visible);
         CHECK(((uint32_t*)(dst+30*scale*pitch))[24*scale]==0xff000000);
         unsigned red=0,partial=0;
         for(unsigned row=23*scale;row<167*scale;row++)for(unsigned col=20*scale;col<(width-20)*scale;col++) {
@@ -45,6 +45,12 @@ int main(void) {
         }
         CHECK(red>20 && partial>0);
         unsigned left=(width-216)/2;
+        CHECK(((uint32_t*)(dst+163*scale*pitch))[(left+5)*scale]==0xff00ff00);
+        unsigned wall=(width/2-30)*scale, opposite=(width/2+30)*scale;
+        uint32_t *scan=(uint32_t *)(dst+50*scale*pitch);
+        CHECK(scan[wall]!=0xff000000 && scan[opposite]==0xff000000);
+        DoomMapRaster(frame,(DoomMapPose){0,0,0,0.25},dst,pitch,width,scale,false,true,palettes,visible);
+        CHECK(scan[wall]==0xff000000 && scan[opposite]!=0xff000000);
         CHECK(((uint32_t*)(dst+163*scale*pitch))[(left+5)*scale]==0xff00ff00);
         for(unsigned row=0;row<height;row++) {
             uint32_t *pixels=(uint32_t*)(dst+row*pitch);
@@ -56,12 +62,18 @@ int main(void) {
         for(unsigned guard=0;guard<32;guard++)CHECK(allocation[guard]==0x5a && allocation[pitch*height+32+guard]==0x5a);
         for(unsigned row=0;row<height;row++)for(unsigned col=0;col<width*scale;col++)
             ((uint32_t*)(dst+row*pitch))[col]=0xff808080;
-        DoomMapRaster(frame,(DoomMapPose){0,0,0,0.25},dst,pitch,width,scale,true,palettes,visible);
+        DoomMapRaster(frame,(DoomMapPose){0,0,0,0.25},dst,pitch,width,scale,true,false,palettes,visible);
         CHECK(((uint32_t*)(dst+30*scale*pitch))[24*scale]==0xff606060);
+        const unsigned colors[]={42,0,255};for(unsigned i=0;i<3;i++){
+            for(unsigned ny=0;ny<144;ny++)palettes[ny][colors[i]]=0xff123456+i;
+            frame->has_background=true;frame->background=(uint8_t)colors[i];
+            DoomMapRaster(frame,(DoomMapPose){0,0,0,0.25},dst,pitch,width,scale,false,false,palettes,visible);
+            CHECK(((uint32_t*)(dst+30*scale*pitch))[24*scale]==0xff123456+i);
+        }frame->has_background=false;
         visible[7]=false;
         for(unsigned dy=0;dy<scale;dy++)for(unsigned col=20*scale;col<(width-20)*scale;col++)
             ((uint32_t*)(dst+(30*scale+dy)*pitch))[col]=0xffabcdef;
-        DoomMapRaster(frame,(DoomMapPose){0,0,0,0.25},dst,pitch,width,scale,false,palettes,visible);
+        DoomMapRaster(frame,(DoomMapPose){0,0,0,0.25},dst,pitch,width,scale,false,false,palettes,visible);
         for(unsigned dy=0;dy<scale;dy++)for(unsigned col=20*scale;col<(width-20)*scale;col++)
             CHECK(((uint32_t*)(dst+(30*scale+dy)*pitch))[col]==0xffabcdef);
         visible[7]=true;free(allocation);

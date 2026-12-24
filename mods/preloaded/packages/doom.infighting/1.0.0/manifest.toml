@@ -3,7 +3,7 @@ id = "doom.infighting"
 version = "1.0.0"
 name = "Monster Infighting"
 author = "DoomSNESRecomp contributors"
-description = "Monsters retaliate against enemies that hurt them, with SNES-specific same-species protections."
+description = "Let monsters turn on each other when they get caught in the crossfire."
 license = "PolyForm-Noncommercial-1.0.0"
 resolver = "declarative"
 save_compatibility = "shared"
@@ -15,7 +15,7 @@ rom_sha256 = "d45e26eb10c323ecd480e5f2326b223e29264c3adde67f48f0d2791128e519e8"
 [[feature]]
 id = "monster-infighting"
 name = "Enable monster infighting"
-description = "Cross-species retaliation, intercepted enemy gunfire, and projectile ownership. Protects matching Imps, Pinkies, Lost Souls, Cacodemons, Barons and Cyberdemons from their own attack types. Start a new level after changing this option."
+description = "Monsters can fight back when another enemy hits them. Most demons resist attacks from their own kind. Start a new level after changing this setting."
 group = "Gameplay"
 default_enabled = false
 presentation_only = false

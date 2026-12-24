@@ -24,8 +24,18 @@ int main(int argc,char **argv) {
     CHECK(DoomRotationsDirection(0,-10,0)==6);
     CHECK(DoomRotationsDirection(0,10,16384)==0);
     char error[512];
+    CHECK(DoomRotationsCheckIWAD(argv[1],error,sizeof(error)) && !DoomRotationsEnabled());
+    CHECK(!DoomRotationsCheckIWAD(nullptr,error,sizeof(error)) && error[0]);
     CHECK(DoomRotationsImport(argv[1],argv[2],error,sizeof(error)) || (std::fprintf(stderr,"%s\n",error),false));
     CHECK(DoomRotationsEnabled());
+#ifdef DOOM_XBAND_EXPERIMENT
+    const unsigned marines[]={0,3,6,9,12,15,18,21,22,23,24,25};
+    for(unsigned frame:marines)for(unsigned rotation=0;rotation<8;rotation++) {
+        const auto *p=DoomRotationsPatch(frame,rotation);CHECK(p && p->pixels && p->width && p->height);
+    }
+    CHECK(DoomRotationsPatch(15,0)!=DoomRotationsPatch(15,4));
+    std::puts("Marine walking/firing/pain rotations and non-directional death frames imported for all eight views");
+#endif
     unsigned images[]={26,39,51,65,77,87,95,108,121,218,219,223};
     for(unsigned image:images)for(unsigned direction=0;direction<8;direction++) {
         const DoomRotationPatch *p=DoomRotationsPatch(image,direction);
@@ -72,9 +82,11 @@ int main(int argc,char **argv) {
     for(const auto& f:std::filesystem::recursive_directory_iterator(argv[2]))
         exported|=f.path().filename()=="PLAYPAL.lmp";
     CHECK(exported);
-    DoomRotationsClear();CHECK(!DoomRotationsEnabled());
     auto bad=std::filesystem::path(argv[2]).parent_path()/"invalid.wad";
     { std::ofstream out(bad,std::ios::binary);out<<"IWAD\xff\xff\xff\xff\xff\xff\xff\xff"; }
+    CHECK(!DoomRotationsCheckIWAD(bad.string().c_str(),error,sizeof(error)) && error[0]);
+    CHECK(DoomRotationsEnabled() && DoomRotationsPatch(26,0));
+    DoomRotationsClear();CHECK(!DoomRotationsEnabled());
     CHECK(!DoomRotationsImport(bad.string().c_str(),argv[2],error,sizeof(error)));
     CHECK(error[0] && !DoomRotationsEnabled());
     std::puts("Rotation import, all actors/projectiles, mirrored walk pairs (Pinky/Baron/Spiderdemon), side steps and rejection passed.");

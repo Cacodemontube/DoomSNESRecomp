@@ -3,6 +3,8 @@ void DoomCheatsBeforeFrame(void);
 void DoomCheatsReset(void);
 void DoomCheatsShutdown(void);
 void DoomCheatsSuspended(int suspended);
+/* Title session policy, independent of persisted single-player preferences. */
+void DoomCheatsSetMultiplayer(int multiplayer);
 void DoomCheatsEvent(const void *event);
 #if SNESRECOMP_TRACE
 typedef struct DoomCheatsStats {

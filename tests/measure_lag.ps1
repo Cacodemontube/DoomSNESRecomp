@@ -18,6 +18,8 @@ param(
   [ValidateSet('0','1','adaptive')][string]$VSync = '0',
   [string]$Shader,
   [switch]$Audio,
+  [switch]$DummyAudio,
+  [ValidateRange(0,2147483647)][int]$CpuAffinity = 0,
   [ValidateRange(0,4)][int]$RunAhead = 0,
   [switch]$DisableWorldCache,
   [switch]$Capture,
@@ -112,6 +114,14 @@ if ($config -match '(?m)^Renderer\s*=') {
 # Script input is the sole input source in an isolated measurement.
 $config = $config -replace '(?m)^SourceP1\s*=\s*[^\r\n]*','SourceP1 = 0'
 $config = $config -replace '(?m)^SourceP2\s*=\s*[^\r\n]*','SourceP2 = 0'
+# Portable profiles may omit default-valued General keys. Ensure the actual
+# paced/audio measurement matches its recorded options instead of silently
+# inheriting a host default when regex replacement had no matching key.
+foreach($setting in @(@('DisableFrameDelay',[int](!$Paced)),@('Autosave',0))) {
+  if($config -notmatch ('(?m)^'+$setting[0]+'\s*=')) {
+    $config=$config -replace '(?m)^\[General\]\s*$',("[General]`r`n"+$setting[0]+" = "+$setting[1])
+  }
+}
 Set-Content (Join-Path $root 'config.ini') $config -Encoding ascii
 $routeSource = if ($RouteFile) { (Resolve-Path $RouteFile).Path } else { Join-Path $PSScriptRoot 'presentation_route.txt' }
 $route = Get-Content $routeSource | Where-Object { $StateDumps -or $_ -notmatch '^dump ' }
@@ -134,7 +144,7 @@ $envs = @{
   SNESRECOMP_SCREENSHOT_FROM = [string]$CaptureFrom
   SNESRECOMP_SCREENSHOT_TO = [string]$CaptureTo
   SDL_VIDEODRIVER = $(if ($Desktop) { $null } else { 'dummy' })
-  SDL_AUDIODRIVER = $(if ($Audio) { $null } else { 'dummy' })
+  SDL_AUDIODRIVER = $(if ($Audio -and -not $DummyAudio) { $null } else { 'dummy' })
 }
 $previous = @{}
 if ($Capture) { New-Item -ItemType Directory (Join-Path $root 'captures') | Out-Null }
@@ -145,7 +155,9 @@ try {
     [Environment]::SetEnvironmentVariable($key, $envs[$key], 'Process')
   }
   $args = @('--no-launcher','--script',('"' + (Join-Path $root 'route.txt') + '"'),'--rom',('"' + $Rom + '"'))
-  $process = Start-Process (Join-Path $root 'DoomSNESRecomp.exe') -ArgumentList $args -WorkingDirectory $root -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput (Join-Path $root 'stdout.log') -RedirectStandardError (Join-Path $root 'stderr.log')
+  $process = Start-Process (Join-Path $root 'DoomSNESRecomp.exe') -ArgumentList $args -WorkingDirectory $root -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $root 'stdout.log') -RedirectStandardError (Join-Path $root 'stderr.log')
+  $null=$process.Handle
+  if($CpuAffinity){$process.ProcessorAffinity=[IntPtr]$CpuAffinity}
   Write-Output "Run $RunLabel PID=$($process.Id) root=$root"
   $process.WaitForExit()
   if ($process.ExitCode -ne 0) { throw "Game exit: $($process.ExitCode)" }
@@ -157,6 +169,7 @@ try {
   $sorted = @($intervals | Sort-Object)
   $summary = [ordered]@{ run=$RunLabel; resolutionScale=$ResolutionScale; aspect=$Aspect; enhancements=[bool]$Enhancements; widescreenOnly=[bool]$WidescreenOnly; interpolationOnly=[bool]$InterpolationOnly; requestedFps=$Fps; captures=[bool]$Capture; paced=[bool]$Paced; desktop=[bool]$Desktop; audio=[bool]$Audio; samples=$rows.Count; binarySha256=(Get-FileHash (Join-Path $root 'DoomSNESRecomp.exe')).Hash; romSha256=(Get-FileHash $Rom).Hash; meanIntervalMs=($intervals | Measure-Object -Average).Average; p95Ms=$sorted[[int](($sorted.Count-1)*0.95)]; p99Ms=$sorted[[int](($sorted.Count-1)*0.99)]; maxMs=($intervals | Measure-Object -Maximum).Maximum }
   foreach ($key in @('guest_ms','raster_ms','compose_ms','present_ms','hook_ms','wait_ms','guest_periods')) { $summary[$key] = ($rows | ForEach-Object { [double]$_.$key } | Measure-Object -Average).Average }
+  $summary['cpuAffinityMask']=$CpuAffinity
   $summary['runAhead']=$RunAhead
   $summary['verticalLook']=[bool]$VerticalLook
   $summary['worldCacheDisabled']=[bool]$DisableWorldCache

@@ -2,6 +2,20 @@
  * Retail USA has three extra images before the projectile block. Its
  * RLImagesTable at $5a8000 resolves BAL7 flight to 218/219, MISL to 223.
  * Source-list ordinals 215/216/220 are explosion frames in retail. */
+#ifdef DOOM_XBAND_EXPERIMENT
+    {"PLAY", 'A', 0},
+    {"PLAY", 'B', 3},
+    {"PLAY", 'C', 6},
+    {"PLAY", 'D', 9},
+    {"PLAY", 'E', 12},
+    {"PLAY", 'F', 15},
+    {"PLAY", 'G', 18},
+    {"PLAY", 'H', 21},
+    {"PLAY", 'I', 22},
+    {"PLAY", 'J', 23},
+    {"PLAY", 'K', 24},
+    {"PLAY", 'N', 25},
+#endif
     {"POSS", 'A', 26},
     {"POSS", 'B', 27},
     {"POSS", 'C', 28},
