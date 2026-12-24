@@ -1,8 +1,27 @@
 ## Doom SNES - PC Recompilation Project (By Cacodemontube)
 [Created with SNESRecomp]
 
-A still in development, native PC port of SNES Doom! 
-With a bunch of quality of life improvements and much more to come!
+This is a native PC Port / Static Recompilation of the 1995 USA release of Doom on Super Nintendo.
+The original was made by Randal Linden and used the Super FX 2 Chip to render the 3d graphics.
+
+This port is meant to preserve what Linden had acchieved and for people to enjoy the game in a more accessible manner.
+You can either choose to play the game fully vanilla with the low framerate and resolution, but there is also
+a Mod Section where you can enable various kinds of mods that enhance the experience or even make some neat alterations to the game.
+
+You can also simulate XBAND multiplayer by either playing on LAN, or over the internet via Recomp-UI Netplay by using your Discord to log in.
+That way port forwarding is not needed!
+
+You can also play the multiplayer by yourself with a bot either as an ally in Cooperative or as an opponent in Deathmatch.
+
+===================================================================================================
+DISCLAIMER:
+This program has been written with AI assistance. Specifically with Codex. (I know Claude is in the contributors list,
+but as you can see it's 1 single commit that has nothing in it.)
+
+I will not try to make myself be a genius coder or anything. And I am not trying to claim I'm like Randal Linden. I'll never be on his level.
+My only goal with this project is to celebrate everything he did with as much respect as possible. I have been waiting for a PC port of this version
+of Doom since the release of the original source code back in 2020. So I decided to take matters into my own hands.
+I know AI assistance in coding is a divisive thing, but I will try my best to give it the utmost quality control that I can provide.
 
 ## Release v1.0
 
