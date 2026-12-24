@@ -13,7 +13,7 @@ That way port forwarding is not needed!
 
 You can also play the multiplayer by yourself with a bot either as an ally in Cooperative or as an opponent in Deathmatch.
 
-============================================================================
+====================================================================================
 DISCLAIMER:
 This program has been written with AI assistance. Specifically with Codex. (I know Claude is in the contributors list,
 but as you can see it's 1 single commit that has nothing in it.)
