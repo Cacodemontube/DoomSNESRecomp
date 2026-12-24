@@ -10,10 +10,8 @@ a Mod Section where you can enable various kinds of mods that enhance the experi
 
 You can also simulate XBAND multiplayer by either playing on LAN, or over the internet via Recomp-UI Netplay by using your Discord to log in.
 That way port forwarding is not needed!
-
 You can also play the multiplayer by yourself with a bot either as an ally in Cooperative or as an opponent in Deathmatch.
 
-====================================================================================
 DISCLAIMER:
 This program has been written with AI assistance. Specifically with Codex. (I know Claude is in the contributors list,
 but as you can see it's 1 single commit that has nothing in it.)
