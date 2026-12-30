@@ -29,7 +29,8 @@ def image(correct=True):
 
 
 def archive(root, version, extra=(), compression=zipfile.ZIP_DEFLATED,
-            exe=image(), skip='', symlink=False, logo=b'unit-test-logo', marker=None):
+            exe=image(), skip='', symlink=False, logo=b'unit-test-logo', marker=None,
+            inventory=None):
     raw = io.BytesIO()
     entries = [
         ('DoomSNESRecomp.exe', exe),
@@ -39,6 +40,11 @@ def archive(root, version, extra=(), compression=zipfile.ZIP_DEFLATED,
         ('mods/preloaded/packages/doom.faces/1.0.0/manifest.toml', b'fixture'),
         ('VERSION', (marker or version).encode() + b'\r\n'),
     ]
+    if inventory is not None:
+        info = {'release': root, 'files': [
+            {'path': name, 'sha256': hashlib.sha256(blob).hexdigest()} for name, blob in entries]}
+        inventory(info)
+        entries.append(('BUILD_INFO.json', json.dumps(info).encode('ascii')))
     with zipfile.ZipFile(raw, 'w', compression) as z, warnings.catch_warnings():
         warnings.simplefilter('ignore', UserWarning)
         for name, blob in entries + list(extra):
@@ -78,11 +84,39 @@ def case(label, expected='reject', version='0.05', installed='0.04', metadata=No
 
 
 with tempfile.TemporaryDirectory() as temp:
+    installed = Path(temp)/'DoomSNESRecomp'
+    installed.mkdir()
+    (installed/'VERSION').write_text('1.0\n')
+    (installed/'xband.ini').write_text('test\n')
+    (installed/'releases'/f'DoomSNESRecomp-v1.1-{platform}').mkdir(parents=True)
+
+    def policy(folder):
+        return subprocess.check_output([verify, '--folder-policy', folder],
+                                       text=True, timeout=10).strip()
+
+    assert policy(installed) == 'in-place'
+    for marker in ('CMakeCache.txt', 'CMakeFiles', 'CMakeLists.txt', 'build.ninja', '.git'):
+        source = Path(temp)/('dev-' + marker)
+        source.mkdir()
+        (source/marker).touch()
+        assert policy(source) == 'separate'
+    count += 6
     feed, data = Path(temp)/'release.json', Path(temp)/'package.zip'
     case('deflated', '0.05')
     case('stored', '0.05', compression=zipfile.ZIP_STORED)
     case('numeric sort', '0.10', version='0.10', installed='0.09')
     case('patch release', '0.04.1', version='0.04.1')
+    case('public XBAND upgrade', '1.1', installed='1.0', version='1.1', inventory=lambda i: None)
+    case('retry under patch-zero tag', '1.1.0', installed='1.0', version='1.1.0',
+         inventory=lambda i: None)
+    case('already upgraded', 'current', installed='1.1', version='1.1.0')
+    case('mismatched release inventory', inventory=lambda i: i.update(release='other'))
+    case('altered extracted file', inventory=lambda i: i['files'][0].update(sha256='0'*64))
+    case('unexpected extracted file', inventory=lambda i: i['files'].pop())
+    case('missing extracted file', inventory=lambda i: i['files'][0].update(path='LICENSE'))
+    case('repeated extracted file', inventory=lambda i: i['files'].append(i['files'][0]))
+    case('private path in inventory', inventory=lambda i: i['files'][0].update(path='rom.cfg'))
+    case('unsafe path in inventory', inventory=lambda i: i['files'][0].update(path='../VERSION'))
     case('same', 'current', installed='0.05')
     case('equivalent', 'current', installed='0.5.0')
     case('downgrade', 'current', installed='0.06')

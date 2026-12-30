@@ -1767,11 +1767,61 @@ index 155b5b0..9e911d6 100644
      char mod_cosmetic_allow[512];
  } SnesLobbyMatchCaps;
  
+diff --git a/runner/src/host_report.c b/runner/src/host_report.c
+index b00663d..6642253 100644
+--- a/runner/src/host_report.c
++++ b/runner/src/host_report.c
+@@ -144,8 +144,28 @@ static void hr_json_escape(const char *src, char *out, size_t cap) {
+     if (cap == 0) return;
+     size_t o = 0;
+     if (src == NULL) { out[0] = 0; return; }
++#ifdef _WIN32
++    // Win32 module paths and working-directory breadcrumbs may contain
++    // local code-page bytes. Preserve valid UTF-8 from SDL and emit JSON
++    // escapes for native paths so the last-run report stays readable.
++    int native_bytes = -1;
++#endif
+     for (const char *p = src; *p && o + 6 < cap; p++) {
+         unsigned char c = (unsigned char)*p;
++#ifdef _WIN32
++        if (c >= 0x80) {
++            if (native_bytes < 0)
++                native_bytes = !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, NULL, 0);
++            if (native_bytes) {
++                int n = (p[1] && IsDBCSLeadByteEx(CP_ACP, c)) ? 2 : 1;
++                wchar_t wc = 0xfffd;
++                if (MultiByteToWideChar(CP_ACP, 0, p, n, &wc, 1) != 1) wc = 0xfffd;
++                o += (size_t)snprintf(out + o, cap - o, "\\u%04x", (unsigned)wc);
++                p += n - 1;
++                continue;
++            }
++        }
++#endif
+         if (c == '\\' || c == '"') {
+             out[o++] = '\\'; out[o++] = (char)c;
+         } else if (c == '\n') {
 diff --git a/runner/src/mod_runtime.cpp b/runner/src/mod_runtime.cpp
-index d83e311..1557747 100644
+index d83e311..7e0c377 100644
 --- a/runner/src/mod_runtime.cpp
 +++ b/runner/src/mod_runtime.cpp
-@@ -211,6 +211,7 @@ struct RegisteredPlugin {
+@@ -24,6 +24,16 @@
+ #include <utility>
+ #include <vector>
+
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#endif
++
+ namespace fs = std::filesystem;
+
+ namespace SNESRecomp {
+@@ -211,6 +221,7 @@ struct RegisteredPlugin {
       * all: activation runs registered callbacks, and an unregistered id
       * resolves to nothing. */
      bool presentation = false;
@@ -1779,7 +1829,7 @@ index d83e311..1557747 100644
  };
  
  std::map<std::string, RegisteredPlugin>& registered_plugins() {
-@@ -1152,6 +1153,14 @@ bool feature_exempt(Runtime& runtime, const Package& package,
+@@ -1152,6 +1163,14 @@ bool feature_exempt(Runtime& runtime, const Package& package,
      return cosmetic_allowed(runtime, package);
  }
  
@@ -1794,7 +1844,41 @@ index d83e311..1557747 100644
  std::string option_value(Runtime& runtime, const Package& package,
                           const Feature& feature, const Option& option) {
      PackageSelection& package_state = package_selection(runtime, package);
-@@ -2991,6 +3000,13 @@ extern "C" int snes_mod_register_activation_plugin(
+@@ -2541,10 +2560,31 @@ int provider_set_option(void*, const char*, const char*,
+     return 0;
+ }
+
++// The Windows C host uses GetModuleFileNameA and the narrow CRT for
++// these paths. MinGW's filesystem may interpret narrow paths as UTF-8.
++// Convert at the host boundary before initializing mods or verifying a ROM.
++static bool host_path(const char* text, fs::path& out) {
++    if (!text || !*text) return true;
++#ifdef _WIN32
++    int count = MultiByteToWideChar(CP_ACP, 0, text, -1, nullptr, 0);
++    std::wstring wide(count, L'\0');
++    if (!count || !MultiByteToWideChar(CP_ACP, 0, text, -1, wide.data(), count)) {
++        state().error = "Could not read the Windows file path.";
++        return false;
++    }
++    wide.pop_back();
++    out = std::move(wide);
++#else
++    out = text;
++#endif
++    return true;
++}
++
+ int provider_commit(void*, const char* image_path) {
+     std::string error;
+-    if (!mod_runtime_commit(
+-            image_path ? fs::path(image_path) : fs::path(), &error)) {
++    fs::path image;
++    if (!host_path(image_path, image)) return 0;
++    if (!mod_runtime_commit(image, &error)) {
+         state().error = error;
+         return 0;
+     }
+@@ -2991,6 +3031,13 @@ extern "C" int snes_mod_register_activation_plugin(
      return 1;
  }
  
@@ -1808,19 +1892,35 @@ index d83e311..1557747 100644
  extern "C" int snes_mod_register_presentation_plugin(
      const char* id, SNESModActivationCallback callback) {
      if (!snes_mod_register_activation_plugin(id, callback)) return 0;
-@@ -3070,6 +3086,11 @@ extern "C" int snes_mod_runtime_commit_c(const char* rom_path) {
-         rom_path ? fs::path(rom_path) : fs::path(), &error) ? 1 : 0;
+@@ -3058,16 +3105,24 @@ extern "C" uint32_t snes_mod_runtime_synthetic_sram_size_c(void) {
+ extern "C" int snes_mod_runtime_initialize_c(
+     const char* root, const char* game_id, const char* rom_sha256) {
+     std::string error;
++    fs::path catalog;
++    if (!SNESRecomp::host_path(root ? root : "mods", catalog)) return 0;
+     return SNESRecomp::mod_runtime_initialize(
+-        root ? fs::path(root) : fs::path("mods"),
++        catalog,
+         game_id ? game_id : "",
+         rom_sha256 ? rom_sha256 : "", &error) ? 1 : 0;
  }
  
+ extern "C" int snes_mod_runtime_commit_c(const char* rom_path) {
+     std::string error;
+-    return SNESRecomp::mod_runtime_commit(
+-        rom_path ? fs::path(rom_path) : fs::path(), &error) ? 1 : 0;
++    fs::path image;
++    if (!SNESRecomp::host_path(rom_path, image)) return 0;
++    return SNESRecomp::mod_runtime_commit(image, &error) ? 1 : 0;
++}
++
 +extern "C" int snes_mod_runtime_save_selections_c(void) {
 +    auto& runtime = SNESRecomp::state();
 +    return runtime.initialized && SNESRecomp::save_state(runtime, &runtime.error);
-+}
-+
- extern "C" void snes_mod_runtime_activate_plugins_c(void) {
-     SNESRecomp::mod_runtime_activate_plugins();
  }
-@@ -3329,7 +3350,8 @@ extern "C" int snes_mod_runtime_effective_set_c(char* out, uint32_t cap) {
+
+ extern "C" void snes_mod_runtime_activate_plugins_c(void) {
+@@ -3329,7 +3384,8 @@ extern "C" int snes_mod_runtime_effective_set_c(char* out, uint32_t cap) {
              for (const SNESRecomp::Feature& feature : package->features) {
                  if (!SNESRecomp::feature_enabled(runtime, *package, feature))
                      continue;
@@ -1830,7 +1930,7 @@ index d83e311..1557747 100644
                      continue;
                  text += package_id;
                  text += '@';
-@@ -3626,7 +3648,8 @@ extern "C" int snes_mod_runtime_plan_rows_c(SnesModPkgRow* out, int max) {
+@@ -3626,7 +3682,8 @@ extern "C" int snes_mod_runtime_plan_rows_c(SnesModPkgRow* out, int max) {
               * anyone shopping for -- and refusing a joiner who lacks it would
               * reintroduce, at the package grain, exactly the barrier the flag
               * exists to remove at the feature grain. */
@@ -1840,7 +1940,7 @@ index d83e311..1557747 100644
                  continue;
              if (!feats.empty()) feats += ',';
              feats += feature.id;
-@@ -3723,10 +3746,16 @@ extern "C" int snes_mod_runtime_check_set_c(const char* want, char* reason,
+@@ -3723,10 +3780,16 @@ extern "C" int snes_mod_runtime_check_set_c(const char* want, char* reason,
              return SNES_MODSET_VERSION;
          }
          const SNESRecomp::Package& package = pkg_it->second.at(version);
@@ -1858,7 +1958,7 @@ index d83e311..1557747 100644
          /* Every option the host names must exist here and accept their
           * value; a value this build rejects is as fatal as a missing package. */
          std::istringstream toks{sp == std::string::npos ? std::string()
-@@ -3817,7 +3846,8 @@ extern "C" int snes_mod_runtime_adopt_set_c(const char* want, char* reason,
+@@ -3817,7 +3880,8 @@ extern "C" int snes_mod_runtime_adopt_set_c(const char* want, char* reason,
              SNESRecomp::selected_package(runtime, sel.first.c_str());
          if (!package) continue;
          for (const SNESRecomp::Feature& feature : package->features) {

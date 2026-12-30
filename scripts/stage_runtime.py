@@ -5,6 +5,7 @@ import pathlib
 import shutil
 import struct
 import subprocess
+import sys
 import zipfile
 
 p=argparse.ArgumentParser()
@@ -34,7 +35,8 @@ if not a.zip:
     stage.mkdir(parents=True,exist_ok=False)
     exe='DoomSNESRecomp.exe' if a.platform.startswith('Windows') else 'DoomSNESRecomp'
     shutil.copy2(build/exe,stage/exe)
-    shutil.copytree(build/'assets',stage/'assets')
+    # The rotations cache is created from the player's own IWAD.
+    shutil.copytree(build/'assets',stage/'assets',ignore=shutil.ignore_patterns('pc-rotations'))
     # Never stage a player's state or installed mods from a development build.
     packages=pathlib.Path('mods/preloaded/packages')
     for src in (build/packages).glob('doom.*/*/manifest.toml'):
@@ -108,6 +110,9 @@ if not a.zip:
             'To play the game, supply your own verified Doom (USA).sfc.\n'
             'This is a local demonstration, not a public release.\n')
 else:
+    if a.platform.startswith('Windows') and not a.update_demo and config.get('DOOM_RELEASE_UPDATES')=='ON':
+        # Generate this last, after runtime bundling and any release edits.
+        subprocess.run([sys.executable, root/'scripts/windows_update_inventory.py', stage], check=True)
     files=list(stage.rglob('*'))
     forbidden={'.sfc','.smc','.srm','.sav','.mp4','.fig'}
     personal={'config.ini','rom.cfg','keybinds.ini','input.ini','state.toml'}

@@ -8,3 +8,9 @@
 Both players need v1.1 for multiplayer.
 
 Download the ZIP for your platform and extract the whole folder. Run **DoomSNESRecomp.exe** on Windows or **./DoomSNESRecomp** on Linux, Steam Deck or macOS. Select your own verified **Doom (USA).sfc** ROM. No ROM or WAD is included.
+
+## Updating from v1.0
+
+On Windows, open **Settings**, choose **Check for updates**, then **Update and restart**. The v1.0 prompt may mention a separate folder. Wait for confirmation, then use your usual shortcut. The corrected update installs in the original game folder and keeps your ROM, saves, settings and mods in place. Previous files are in **Update Backups**.
+
+If you already downloaded the withdrawn v1.1 build, the launcher may reuse its cached copy. Download the replacement ZIP from this release and extract it into a fresh folder. Linux, Steam Deck and macOS users should also download the ZIP for their platform manually.

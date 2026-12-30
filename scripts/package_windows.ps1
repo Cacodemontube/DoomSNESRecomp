@@ -22,7 +22,12 @@ if ($machine -ne $expected) { throw "Executable architecture does not match $Arc
 Copy-Item -LiteralPath $exe -Destination $stage
 $cache = Get-Content -LiteralPath "$build/CMakeCache.txt"
 if ($cache -match '^DOOM_UPDATE_DEMO:STRING=.+') { throw 'Do not publish an offline update simulation.' }
-Copy-Item -LiteralPath "$build/assets" -Destination $stage -Recurse
+New-Item -ItemType Directory -Path "$stage/assets" | Out-Null
+foreach ($asset in Get-ChildItem -LiteralPath "$build/assets") {
+    if ($asset.Name -ne 'pc-rotations') {
+        Copy-Item -LiteralPath $asset.FullName -Destination "$stage/assets" -Recurse
+    }
+}
 $manifests = Get-ChildItem -Path "$build/mods/preloaded/packages/doom.*/*/manifest.toml" -File
 if (!$manifests) { throw 'Bundled mod manifests missing.' }
 foreach ($manifest in $manifests) {
@@ -105,6 +110,12 @@ $forbidden = Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object {
     $_.Extension -in @('.sfc','.smc','.srm','.fig') -or $_.Name -in @('rom.cfg','config.ini','keybinds.ini','input.ini')
 }
 if ($forbidden) { throw 'Runtime package contains ROM or machine-specific state.' }
+if ($cache -match '^DOOM_RELEASE_UPDATES:BOOL=ON') {
+    $pythonPath = $cache | Where-Object { $_ -match '^_?Python3_EXECUTABLE:[^=]+=' } | Select-Object -First 1
+    $python = if ($pythonPath) { ($pythonPath -split '=', 2)[1] } else { 'python' }
+    & $python "$PSScriptRoot/windows_update_inventory.py" $stage
+    if ($LASTEXITCODE -ne 0) { throw 'Could not generate the Windows update inventory.' }
+}
 $zip = "$stage.zip"
 Compress-Archive -LiteralPath $stage -DestinationPath $zip -CompressionLevel Optimal
 Get-FileHash -LiteralPath $zip -Algorithm SHA256

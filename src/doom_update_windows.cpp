@@ -128,7 +128,7 @@ int DoomUpdateEntry(int* argc,char** argv) {
     if (!std::strcmp(argv[1],"--confirm-release")) {
         try {
             if (*argc != 4) return 2;
-            acceptRestart(argv[2],argv[3]);
+            if (acceptRestart(argv[2],argv[3])) return 0;
             auto& s = state();
             s.status.phase = DOOM_UPDATE_INSTALLED;
             s.checked = true;

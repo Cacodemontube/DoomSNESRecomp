@@ -79,6 +79,9 @@ if(BUILD_TESTING)
         add_executable(doom_update_verify tests/doom_update_verify.cpp src/doom_update_package.cpp
             "${SNESRECOMP_ROOT}/runner/src/sha256.c")
         target_compile_features(doom_update_verify PRIVATE cxx_std_17)
+        # Public Windows builds include XBAND. Exercise that variant even
+        # when this test runs from a developer's single-player build.
+        target_compile_definitions(doom_update_verify PRIVATE DOOM_XBAND_EXPERIMENT=1)
         target_include_directories(doom_update_verify PRIVATE src "${SNESRECOMP_ROOT}/runner/src")
         if(update_libs)
             target_link_libraries(doom_update_verify PRIVATE "${DOOM_UPDATE_CURL_ROOT}/lib/libz.a")

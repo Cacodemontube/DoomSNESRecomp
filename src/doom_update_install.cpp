@@ -187,19 +187,24 @@ struct Channel final : Handoff {
 
 static SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE};
 static Handle confirm;
-static bool parentMatches(HANDLE parent, const fs::path& original) {
-    const DWORD pid = GetProcessId(parent);
-    wchar_t image[32768];
-    DWORD size = 32768;
-    if (!pid || !QueryFullProcessImageNameW(parent,0,image,&size) ||
-        _wcsicmp(image,original.c_str()) != 0) return false;
+static DWORD parentId() {
     auto processes = handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));
     PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
     for (BOOL ok = Process32FirstW(processes.get(),&entry); ok; ok = Process32NextW(processes.get(),&entry)) {
-        if (entry.th32ProcessID == GetCurrentProcessId()) return entry.th32ParentProcessID == pid;
+        if (entry.th32ProcessID == GetCurrentProcessId()) return entry.th32ParentProcessID;
     }
-    return false;
+    return 0;
+}
+static fs::path processPath(HANDLE process) {
+    wchar_t image[32768];
+    DWORD size = 32768;
+    require(QueryFullProcessImageNameW(process,0,image,&size) && size,invalid);
+    return fs::path(image);
+}
+static bool parentMatches(HANDLE parent, const fs::path& original) {
+    const DWORD pid = GetProcessId(parent);
+    return pid && parentId() == pid && !_wcsicmp(processPath(parent).c_str(),original.c_str());
 }
 static void notify(const char* text) {
     if (std::getenv("LNG_TEST_HIDDEN") && std::getenv("LNG_SCRIPT")) {
@@ -209,14 +214,24 @@ static void notify(const char* text) {
     MessageBoxA(nullptr,text,"DoomSNESRecomp update",MB_OK|MB_ICONWARNING|MB_SETFOREGROUND);
 }
 
-static bool protectedFolder(const fs::path& root) {
-#ifdef DOOM_XBAND_EXPERIMENT
-    // A public build can omit developer-only features and networking.
-    if (!simulated()) return true;
-#endif
-    return fs::exists(root/L"CMakeCache.txt") || fs::exists(root/L"build.ninja") ||
-           fs::exists(root/L".git");
-}
+// An update can fail before the game writes its usual last-run report. Leave
+// a small local log next to the rollback files, without user paths or tokens.
+struct UpdateLog {
+    Handle output;
+    UpdateLog(const fs::path& backup, const Release& release) {
+        HANDLE file = CreateFileW(diskPath(backup/L"update.log").c_str(),GENERIC_WRITE,
+                                  FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if (file != INVALID_HANDLE_VALUE) output.reset(file);
+        line(release.stem().c_str());
+    }
+    void line(const char* message) const noexcept {
+        if (!output) return;
+        DWORD written = 0;
+        WriteFile(output.get(),message,DWORD(strlen(message)),&written,nullptr);
+        WriteFile(output.get(),"\r\n",2,&written,nullptr);
+    }
+};
+
 struct Change {
     fs::path original, staged, backup;
     bool existed;
@@ -229,8 +244,11 @@ struct Transaction {
     size_t replaced = 0;
     bool separate;
 
-    Transaction(const fs::path& folderPath, const fs::path& root, const Release& release)
-        : backup(folderPath), destination(root), staged(backup/L"incoming"), separate(protectedFolder(root)) {
+    Transaction(const fs::path& folderPath, const fs::path& root, const Release& release,
+                bool legacy = false)
+        : backup(folderPath), destination(root), staged(backup/(legacy ? L"handoff" : L"incoming")),
+          separate(protectedFolder(root)) {
+        require(!legacy || !separate,pathError);
         if (separate) {
             destination /= L"releases";
             folder(destination);
@@ -309,6 +327,77 @@ static void restart(const fs::path& program, const string& version) {
     // Do not replace a live program or terminate a slow machine's process.
     notify("The new launcher has not confirmed startup yet. Your previous files are in Update Backups.");
 }
+
+// Read a single allowlisted file from the directory V1.0 just installed.
+// Do not enumerate the user's tree, traverse links or create missing paths.
+static Bytes readReleaseFile(fs::path base, const string& name, size_t limit) {
+    const fs::path relative(name);
+    require(regular(base,true),pathError);
+    for (const auto& part : relative.parent_path()) {
+        base /= part;
+        require(regular(base,true),pathError);
+    }
+    const auto path = base/relative.filename();
+    require(regular(path,false),pathError);
+    auto input = handle(CreateFileW(diskPath(path).c_str(),GENERIC_READ,FILE_SHARE_READ,
+        nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr),pathError);
+    LARGE_INTEGER size{};
+    require(GetFileSizeEx(input.get(),&size) && size.QuadPart >= 0 &&
+            size.QuadPart <= static_cast<LONGLONG>(limit),invalid);
+    Bytes bytes(static_cast<size_t>(size.QuadPart));
+    DWORD got = 0;
+    require(bytes.empty() || (ReadFile(input.get(),bytes.data(),DWORD(bytes.size()),&got,nullptr)
+            && got == bytes.size()),pathError);
+    return bytes;
+}
+
+// Public V1.0 incorrectly installed every XBAND update side by side. Its
+// helper still owns update.lock, the old executable backup and the original
+// restart event. Finish that same transaction while it waits for us.
+static void finishLegacyUpdate(const fs::path& root, const fs::path& source, const Release& release) {
+    require(regular(root,true) && regular(root/backups,true) &&
+            regular(source.parent_path(),true) && regular(source,true),pathError);
+    auto parent = handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                                     FALSE,parentId()),invalid);
+    const auto backup = processPath(parent.get()).parent_path();
+    require(backup.parent_path() == root/backups &&
+            backup.filename().native().rfind(L"v1.0-",0) == 0 &&
+            parentMatches(parent.get(),backup/exe) && regular(backup,true) &&
+            WaitForSingleObject(parent.get(),0) == WAIT_TIMEOUT,invalid);
+    const auto version = readReleaseFile(root,"VERSION",40);
+    const string installed(version.begin(),version.end());
+    require((installed == "1.0" || installed == "1.0\n" || installed == "1.0\r\n") &&
+            newer(release.version,"1.0"),invalid);
+    // The parent must be running the unchanged backup made by the original
+    // launcher. A normal open of an extracted ZIP must never do this.
+    const auto original = readReleaseFile(root,app,80 * 1024 * 1024);
+    auto backupHandle = verified(backup/exe,original);
+    UpdateLog log(backup,release);
+    log.line("Continuing the V1.0 update in the original installation.");
+    Transaction tx(backup,root,release,true);
+    try {
+        auto files = readInstalledRelease(release,readReleaseFile(source,inventory,max_metadata),
+            [&](const string& name, size_t limit){ return readReleaseFile(source,name,limit); });
+        tx.stage(files);
+        // Close the verification handle on the destination before MoveFileExW.
+        // Windows permits a shared-delete handle on the incoming file, but an
+        // open destination still prevents replacing the original executable.
+        verified(root/exe,original);
+        require(WaitForSingleObject(parent.get(),0) == WAIT_TIMEOUT,invalid);
+        log.line("Release verified and previous files backed up.");
+        tx.apply(files);
+        log.line("Starting the updated launcher.");
+        restart(root/exe,release.version);
+        log.line("Installed in the original folder.");
+    } catch (const std::exception& e) {
+        log.line(e.what());
+        const bool restored = tx.restore();
+        log.line(restored ? "Original files restored." : "Rollback incomplete.");
+        if (!restored)
+            notify("Some files could not be restored. Your previous files are in Update Backups.");
+        throw;
+    }
+}
 } // namespace
 
 fs::path installation() { return executable().parent_path(); }
@@ -375,17 +464,23 @@ int installerMain(int argc,char** argv) {
         auto files = unpack(release,Bytes(data,data+size));
         auto lock = handle(CreateFileW(diskPath(here.parent_path()/L"update.lock").c_str(),GENERIC_WRITE,0,
             nullptr,CREATE_NEW,FILE_FLAG_DELETE_ON_CLOSE,nullptr),"Another update is in progress.");
+        UpdateLog log(here,release);
         Transaction tx(here,root,release);
+        log.line(tx.separate ? "Development folder. Installing separately." : "Updating in place.");
         tx.stage(files);
         channel->report(ready);
         if (WaitForSingleObject(parent.get(),150000) != WAIT_OBJECT_0 || channel->state() != approved)
             return 2;
         try {
             tx.apply(files);
+            log.line("Starting the updated launcher.");
             restart(tx.destination/exe,release.version);
+            log.line("Installed.");
             return 0;
         } catch (const std::exception& e) {
             const bool restored = tx.restore();
+            log.line(e.what());
+            log.line(restored ? "Original files restored." : "Rollback incomplete.");
             string message = string("Update failed. ") + e.what();
             message += restored ? "\n\nYour previous version was restored." :
                      "\n\nSome files could not be restored. Your previous files are in Update Backups.";
@@ -401,9 +496,24 @@ int installerMain(int argc,char** argv) {
         return 1;
     }
 }
-void acceptRestart(const char* event, const char* version) {
-    require(!std::strcmp(currentVersion(),version),invalid);
+bool acceptRestart(const char* event, const char* version) {
+    // A patch-zero tag is the same release. The original updater uses the
+    // exact tag spelling for the download directory and the VERSION file.
+    const string running = currentVersion();
+    require(running == version || running + ".0" == version,invalid);
     confirm = inherited(event);
+    if (simulated()) return false;
+    const Release release{version,{},0};
+    const auto source = installation();
+    if (source.filename() != release.stem() || source.parent_path().filename() != L"releases")
+        return false;
+    const auto root = source.parent_path().parent_path();
+    if (protectedFolder(root)) return false;
+    finishLegacyUpdate(root,source,release);
+    // Only acknowledge the V1.0 helper after the launcher at the original
+    // path has confirmed its first frame. Never start a second UI here.
+    presented();
+    return true;
 }
 void presented() {
     if (confirm) {

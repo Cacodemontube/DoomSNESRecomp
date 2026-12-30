@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -28,4 +29,11 @@ bool newer(const std::string& offered, const std::string& installed);
 std::string hash(const Bytes& data);
 Release latest(const std::string& metadata, const std::string& installed);
 std::vector<File> unpack(const Release& release, const Bytes& archive);
+
+// V1.0 hands the new application an extracted directory, not the ZIP.
+// Only names from its checked release inventory may be read.
+inline constexpr char inventory[] = "BUILD_INFO.json";
+using ReadFileData = std::function<Bytes(const std::string&, size_t)>;
+std::vector<File> readInstalledRelease(const Release& release, Bytes catalog,
+                                       const ReadFileData& readFile);
 }

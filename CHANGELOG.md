@@ -7,6 +7,9 @@
   take each gun once per life, even when item respawn is enabled.
 - Both players need the same version to share a match. The new rules are
   also available in two-window and bot matches.
+- Windows updates now restart from your original game folder, including
+  upgrades started by the V1.0 launcher. Your shortcuts, ROM, saves and
+  settings stay in place. The previous files are kept in Update Backups.
 
 # v1.0
 

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -224,6 +225,56 @@ static Bytes inflateEntry(const uint8_t* src, unsigned packed, unsigned size, un
     return dst;
 }
 
+static void validateRelease(const Release& release, std::vector<File>& files) {
+    bool exe = false, version = false, music = false, assets = false;
+    for (const auto& file : files) {
+        const auto& name = file.name;
+        const auto& data = file.data;
+        if (name == app) { checkExe(data); exe=true; }
+        if (name == "VERSION") {
+            string s(data.begin(),data.end());
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            require(s == release.version, "The downloaded package version does not match the release.");
+            version=true;
+        }
+        if (name == "launcher_assets/dread.xm") music = data.size() >= 80 &&
+            string_view((const char*)data.data(),17) == "Extended Module: ";
+        if (name == "assets/img/logo1.png") assets = data.size() > 8;
+    }
+    require(exe && version && music && assets, bad_zip);
+    // Leave the original program in place until the other files are ready.
+    std::stable_partition(files.begin(), files.end(), [](const File& file){return file.name != app;});
+}
+
+std::vector<File> readInstalledRelease(const Release& release, Bytes catalog,
+                                       const ReadFileData& readFile) {
+    // The V1.0 helper already validated the GitHub digest and ZIP. Verify the
+    // individual files again before copying them out of its new directory.
+    const string text(catalog.begin(),catalog.end());
+    Json manifest(text);
+    const int list = manifest.field(0,"files",JSMN_ARRAY);
+    require(manifest.get(0,"release") == release.stem() &&
+            manifest.tokens[list].size > 0 && manifest.tokens[list].size < 4096,bad_zip);
+    std::vector<File> files;
+    files.push_back({inventory,std::move(catalog)});
+    std::set<string> seen{lower(inventory)};
+    size_t budget = 256 * 1024 * 1024 - text.size();
+    for (size_t i = list+1; i < manifest.tokens.size() &&
+         manifest.tokens[i].start < manifest.tokens[list].end; ++i) {
+        if (manifest.tokens[i].parent != list) continue;
+        string name(manifest.get(int(i),"path"));
+        require(owned(name) && seen.insert(lower(name)).second,bad_zip);
+        const auto limit = std::min<size_t>(budget,80 * 1024 * 1024);
+        auto data = readFile(name,limit);
+        require(data.size() <= limit && hash(data) == manifest.get(int(i),"sha256"),
+                "A release file changed after extraction. Your original installation was kept.");
+        budget -= data.size();
+        files.push_back({std::move(name),std::move(data)});
+    }
+    validateRelease(release,files);
+    return files;
+}
+
 // Accept the single-root, ordinary (non-ZIP64) archives produced by the
 // release scripts. Never pass an archive path to an OS extraction command.
 std::vector<File> unpack(const Release& release, const Bytes& b) {
@@ -242,7 +293,6 @@ std::vector<File> unpack(const Release& release, const Bytes& b) {
     size_t budget = 256 * 1024 * 1024;
     std::set<string> seen;
     std::vector<File> files;
-    bool exe = false, version = false, music = false, assets = false;
     for (unsigned i = 0; i < count; ++i) {
         const size_t c = cursor;
         require(c <= end && end-c >= 46 && u32(b,c) == 0x02014b50, bad_zip);
@@ -277,22 +327,24 @@ std::vector<File> unpack(const Release& release, const Bytes& b) {
         budget -= size;
         auto data = inflateEntry(b.data()+start,packed,size,method);
         require(crc32(0, data.data(), size) == u32(b,c+16), bad_zip);
-        if (name == app) { checkExe(data); exe=true; }
-        if (name == "VERSION") {
-            string s(data.begin(),data.end());
-            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-            require(s == release.version, "The downloaded package version does not match the release.");
-            version=true;
-        }
-        if (name == "launcher_assets/dread.xm") music = data.size() >= 80 &&
-            string_view((const char*)data.data(),17) == "Extended Module: ";
-        if (name == "assets/img/logo1.png") assets = data.size() > 8;
         files.push_back({name, std::move(data)});
     }
-    require(cursor == end && exe && version && music && assets, bad_zip);
-    // When updating in place, the old executable remains launchable until
-    // all data files and the new version marker have been put in place.
-    std::stable_partition(files.begin(), files.end(), [](const File& file){return file.name != app;});
+    require(cursor == end,bad_zip);
+    auto info = std::find_if(files.begin(),files.end(),[](const File& f){return f.name == inventory;});
+    if (info != files.end()) {
+        std::map<string,Bytes> contents;
+        for (auto& f : files) if (f.name != inventory) contents.emplace(f.name,std::move(f.data));
+        auto checked = readInstalledRelease(release,std::move(info->data),[&](const string& name,size_t){
+            auto it = contents.find(name);
+            require(it != contents.end(),bad_zip);
+            Bytes bytes = std::move(it->second);
+            contents.erase(it);
+            return bytes;
+        });
+        require(contents.empty(),bad_zip);
+        return checked;
+    }
+    validateRelease(release,files);
     return files;
 }
 } // namespace doom_update
