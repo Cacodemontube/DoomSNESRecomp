@@ -99,7 +99,7 @@ enum {
     kSectorCount = 0x9a,
     kSectorData = 0x3080, kSectorSize = 14, kMaxSectors = 205,
     kObjects = 0x5a8e, kObjectSize = 38, kMaxObjects = 100,
-    kNativeViewX = 20, kNativeViewY = 23, /* PPU line 24 is output row 23. */
+    kNativeViewX = DOOM_VIEW_X, kNativeViewY = DOOM_VIEW_Y,
     kOverlayHeight = 240,
     kGsuGo = 1 << 5,
     kMaxHistoryAge = 120,
@@ -1086,8 +1086,14 @@ static void RecordMessagePixel(SuperFx *fx, uint32_t pc, void *context)
     (void)pc;
     RenderJob *job=context;
     unsigned x=superfx_reg(fx,1),y=superfx_reg(fx,2);
-    if(job->messages && fx->colr && x<72 && y<DOOM_VIEW_HEIGHT && job->third<3)
+    if(job->messages && fx->colr && x<72 && y<DOOM_VIEW_HEIGHT && job->third<3) {
         job->messages[y*DOOM_VIEW_WIDTH+job->third*72+x]=fx->colr;
+        /* RLText loads each glyph pixel separately with transparency on.
+         * Suppress its PLOT on this private replay only. The underlying
+         * world stays intact for pitch and reflection, then the HUD pass
+         * draws the captured glyph once in screen coordinates. */
+        fx->colr = 0;
+    }
 }
 
 static void RecordSkyPixel(SuperFx *fx, uint32_t pc, void *context)
@@ -1125,7 +1131,7 @@ static bool RunPrivateTask(RenderJob *job, SuperFx *source, SuperFx *result,
     if(job->inputs.reduced_build>1 && stop_pc==0xc835) {
         const SuperFxReplayPcHook hooks[]={{0xc818,FinishHostGeometryBuild,job}};
         completed=superfx_replay_snapshot_with_history(source,job->ram,result,hooks,1,false);
-    } else if (job->yaw || job->floors) {
+    } else if (job->yaw || job->floors || job->messages) {
         const bool draw = source->r[15].data == kDrawA ||
             source->r[15].data == kDrawB || source->r[15].data == kDrawC ||
             source->r[15].data == kMiscA || source->r[15].data == kMiscB || source->r[15].data == kMiscC;
@@ -1151,14 +1157,18 @@ static bool RunPrivateTask(RenderJob *job, SuperFx *source, SuperFx *result,
             {0xe5bf, RecordMessagePixel, job},
             {0xe5c2, RecordMessagePixel, job},
         };
+        /* Native 4:3 replay can need text without any surface metadata.
+         * In that case the floor and object hooks have no output buffers. */
+        const unsigned first = job->floors ? 0 : 4;
+        const unsigned count = sizeof(draw_hooks)/sizeof(draw_hooks[0]) - first;
 #ifdef DOOM_SINGLE_VIEW_PROBE
         completed = superfx_replay_snapshot_with_history(source, job->ram, result,
-            draw ? draw_hooks : job->yaw ? build_hooks : build_hooks+1,
-            draw ? sizeof(draw_hooks)/sizeof(draw_hooks[0]) : job->yaw ? 2 : 1, false);
+            draw ? draw_hooks + first : job->yaw ? build_hooks : build_hooks+1,
+            draw ? count : job->yaw ? 2 : 1, false);
 #else
         completed = superfx_replay_snapshot_with_history(source, job->ram, result,
-            draw ? draw_hooks : job->yaw ? build_hooks : NULL,
-            draw ? sizeof(draw_hooks)/sizeof(draw_hooks[0]) : job->yaw ? 2 : 0, false);
+            draw ? draw_hooks + first : job->yaw ? build_hooks : NULL,
+            draw ? count : job->yaw ? 2 : 0, false);
 #endif
     } else {
         completed = superfx_replay_snapshot_with_history(source, job->ram, result,
@@ -1503,7 +1513,12 @@ static void ExecuteRenderJob(RenderJob *job)
 #ifdef DOOM_RENDERER_SYNCHRONOUS
     if (!job->inputs.ram) PrepareRenderJob(job); /* Standalone replay probes. */
 #endif
-    if(job->message_buffer)memset(job->message_buffer,0,DOOM_VIEW_WIDTH * DOOM_VIEW_HEIGHT);
+    if (job->message_buffer) {
+        memset(job->message_buffer, 0, DOOM_VIEW_WIDTH * DOOM_VIEW_HEIGHT);
+        /* Level, native-resolution cameras normally skip all PLOT hooks. */
+        if (!yaw && ReadWord(job->inputs.ram, kMessageCount))
+            job->messages = job->message_buffer;
+    }
     if (job->resolution_scene) {
         job->resolution_scene->count = 0;
         job->resolution_scene->sprite_count = 0;
@@ -2179,7 +2194,9 @@ bool DoomRendererDraw(Ppu *ppu, uint8_t *dst, size_t pitch,
             line[x] = s.palettes[y][color];
         }
     }
-    if ((wide || DoomRotationsEnabled()) && s.resolution_scale <= 1)
+    /* Draw the native-sized world once, including a 4:3 window selected
+     * via widescreen Fit. The weapon and any reflection are composed later. */
+    if (wide || DoomRotationsEnabled() || (s.look_enabled && lround(s.horizon_offset) != 0))
         DoomRendererDrawResolution(dst, pitch, width, 1);
     if (s.resolution_scale <= 1 && !s.look_enabled && !DoomRendererMirrorActive())
         DoomRendererDrawWeapon(ppu, dst, pitch, width, height, alpha, true);
@@ -2456,19 +2473,14 @@ static void DrawResolutionRange(uint8_t *dst,size_t pitch,unsigned width,unsigne
     bool exposed_rows[DOOM_VIEW_HEIGHT];
     const bool *raster_rows = s.visible_rows;
     if (scale == 1 && !wide && !DoomRotationsEnabled()) {
-        /* The shifted native picture below replaces all interior rows.
-         * Rasterize newly exposed edges and holes left by native text only;
-         * drawing the covered world a second time cannot change the output. */
+        /* Only the newly exposed strip needs host geometry and sprites.
+         * The shifted native image already has a clean, text-free interior. */
         const int shift = (int)lround(s.horizon_offset);
+        if (!shift) return;
         for (unsigned y = 0; y < DOOM_VIEW_HEIGHT; y++) {
             const int source_y = (int)y - shift;
-            bool exposed = source_y < 0 || source_y >= DOOM_VIEW_HEIGHT;
-            if (!exposed) {
-                const uint8_t *messages = s.message_pixels + source_y * DOOM_VIEW_WIDTH;
-                for (unsigned x = 0; x < DOOM_VIEW_WIDTH && !exposed; x++)
-                    exposed = messages[x] != 0;
-            }
-            exposed_rows[y] = s.visible_rows[y] && exposed;
+            exposed_rows[y] = s.visible_rows[y] &&
+                (source_y < 0 || source_y >= DOOM_VIEW_HEIGHT);
         }
         raster_rows = exposed_rows;
     }
@@ -2508,11 +2520,10 @@ static void DrawResolutionRange(uint8_t *dst,size_t pitch,unsigned width,unsigne
             s.cached_camera.angle, rx, geometry==scene ? (sx - 108) / DOOM_FOCAL : rx/DOOM_FOCAL,
             geometry==scene ? ratio : 1,
             x, scale, dst, pitch, s.palettes, raster_rows, depths,true);
-        if (scale > 1 || DoomRotationsEnabled() || wide)
-            DoomResolutionSprites(wide ? &s.geometry_scene : scene, s.snapshot.rom, s.snapshot.rom_size,
-                wide ? rx / DOOM_FOCAL : (sx - 108) / DOOM_FOCAL,
-                wide ? 1 : ratio, x, scale, dst, pitch,
-                s.palettes, s.visible_rows, depths);
+        DoomResolutionSprites(wide ? &s.geometry_scene : scene, s.snapshot.rom, s.snapshot.rom_size,
+            wide ? rx / DOOM_FOCAL : (sx - 108) / DOOM_FOCAL,
+            wide ? 1 : ratio, x, scale, dst, pitch,
+            s.palettes, raster_rows, depths);
         if (columns == 2 && x + 1 < last)
             for (unsigned y = 0; y < DOOM_VIEW_HEIGHT; y++) {
                 if (!s.visible_rows[y]) continue;
@@ -2606,7 +2617,8 @@ static bool DrawResolution(uint8_t *dst, size_t pitch,
      * camera at that same density across the complete widescreen view,
      * rather than magnifying the side cameras' framebuffer pixels. */
     for(unsigned view=0;view<3;view++) {
-        s.resolution_scenes[view].horizon_offset=s.horizon_offset;
+        s.resolution_scenes[view].horizon_offset = complete_world ?
+            s.horizon_offset : round(s.horizon_offset);
         s.resolution_scenes[view].continuous_uv=wide;
         if(s.resolution_scenes[view].count && scale<=1) {
             DoomResolutionPrepareRays(&s.resolution_scenes[view]);
@@ -2666,7 +2678,6 @@ native_overlay:
             for (unsigned x = x0; x < x1; x++) {
                 unsigned picture = s.map_picture[x];
                 unsigned offset = s.map_y[source_y][x] * DOOM_VIEW_WIDTH + s.map_x[x];
-                if(picture==0 && s.message_pixels[offset])continue;
                 line[x] = s.palettes[y][s.pictures[picture][offset]];
             }
         }

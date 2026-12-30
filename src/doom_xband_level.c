@@ -1,8 +1,9 @@
 #include "doom_xband_level.h"
+#include "doom_xband_settings.h"
 #include "snes/superfx.h"
 #include <string.h>
-enum { Objects=0x5a8e,Stride=38,Count=100,Fixed=Objects+Stride*Count,
-       FixedCount=180,Sectors=0x3080,SectorStride=14,Allocated=0x172,Processing=0x70b6 };
+enum { Objects=0x5a8e,Stride=38,Count=DOOM_XBAND_MOVABLE_SLOTS,Fixed=Objects+Stride*Count,
+       FixedCount=DOOM_XBAND_FIXED_SLOTS,Sectors=0x3080,SectorStride=14,Allocated=0x172,Processing=0x70b6 };
 static unsigned Word(const SuperFx *fx,unsigned p) {
     return superfx_ram_peek(fx,(uint16_t)p)|(unsigned)superfx_ram_peek(fx,(uint16_t)(p+1))<<8;
 }
@@ -125,20 +126,129 @@ static int SectorLinks(const SuperFx *fx,unsigned sector) {
     }
     return p==0;
 }
-int DoomXbandLevelDeathmatch(SuperFx *fx,unsigned *out) {
-    if(!DoomXbandEngineSupported(fx) || !SetupBoundary(fx))return 0;
-    unsigned sectors=Word(fx,0x9a),player=Word(fx,0x18c);
-    if(!sectors || sectors>205 || !Movable(player) || Word(fx,player)==65535 ||
-       superfx_ram_peek(fx,player+5)!=0 || Word(fx,0x2c))return 0;
-    uint8_t linked[Count+FixedCount]={0},processed[Count]={0},remove[Count]={0};
+static unsigned ObjectIndex(unsigned p) {
+    return Movable(p)?(p-Objects)/Stride:Count+(p-Fixed)/8;
+}
+static unsigned ObjectAddress(unsigned index) {
+    return index<Count?Objects+index*Stride:Fixed+(index-Count)*8;
+}
+static int SectorMembership(const SuperFx *fx,uint8_t linked[Count+FixedCount]) {
+    unsigned sectors=Word(fx,0x9a);
+    if(!sectors || sectors>205)return 0;
     for(unsigned sector=0;sector<sectors;sector++) {
         if(!SectorLinks(fx,sector))return 0;
         for(unsigned p=Word(fx,Sectors+sector*SectorStride+12);p;p=Word(fx,p)) {
-            unsigned index=Movable(p)?(p-Objects)/Stride:Count+(p-Fixed)/8;
+            unsigned index=ObjectIndex(p);
             if(linked[index])return 0;
-            linked[index]=1;
+            linked[index]=(uint8_t)(sector+1);
         }
     }
+    return 1;
+}
+
+/* rlobjects.i: a dead soldier/sergeant keeps its movable object and gains
+ * the item flag. Map items instead retain their fixed record after unlink. */
+enum { Soldier=6,Sergeant=7,Shotgun=15,BFG=20,Invulnerable=43,Invisible=45,Goggles=48,ItemFlag=0x10 };
+static int PickupType(unsigned object,unsigned type) {
+    if(object<Fixed)return type==Soldier || type==Sergeant;
+    return type>=Shotgun && type<=Goggles && type!=Invulnerable && type!=Invisible;
+}
+static int NativeDrop(const SuperFx *fx,unsigned p) {
+    /* The native death animation removes Solid and Target and leaves the
+     * corpse linked. A live enemy or a recycled slot must never be armed. */
+    return Word(fx,p)!=65535 && !(superfx_ram_peek(fx,p+4)&0x28) && PickupType(p,superfx_ram_peek(fx,p+5));
+}
+static int WeaponStays(unsigned rules,unsigned type) {
+    return (rules&DOOM_XBAND_WEAPONS_STAY) && (type==Sergeant || (type>=Shotgun && type<=BFG));
+}
+int DoomXbandPickupClaimed(const DoomXbandPickups *items,unsigned object,unsigned actor) {
+    return items && actor<2 && Linked(object) && (items->slots[ObjectIndex(object)].claims&(1u<<actor));
+}
+int DoomXbandPickupTaken(const SuperFx *fx,DoomXbandPickups *items,unsigned rules,
+                         unsigned object,unsigned actor,unsigned sector_head) {
+    if(!Linked(object) || actor>1 || !(superfx_ram_peek(fx,object+4)&ItemFlag))return 0;
+    unsigned type=superfx_ram_peek(fx,object+5);
+    if(!PickupType(object,type))return 0;
+    DoomXbandPickupSlot *slot=&items->slots[ObjectIndex(object)];
+    if(WeaponStays(rules,type)) {
+        slot->claims|=(uint8_t)(1u<<actor);
+        return 1;
+    }
+    if(rules&DOOM_XBAND_RESPAWN_ITEMS) {
+        if(object>=Fixed) {
+            unsigned offset=sector_head-(Sectors+12);
+            if(offset%SectorStride || offset/SectorStride>=Word(fx,0x9a) || offset/SectorStride>=205)return 0;
+            slot->sector=(uint8_t)(offset/SectorStride);
+        }
+        slot->remaining=DOOM_XBAND_PICKUP_FIELDS;
+    }
+    return 0;
+}
+void DoomXbandPickupsNewLife(DoomXbandPickups *items,unsigned actor) {
+    if(actor>1)return;
+    for(unsigned i=0;i<Count+FixedCount;i++)items->slots[i].claims&=(uint8_t)~(1u<<actor);
+}
+int DoomXbandPickupsAdvance(SuperFx *fx,DoomXbandPickups *items,unsigned fields) {
+    for(unsigned i=0;i<Count+FixedCount;i++) {
+        DoomXbandPickupSlot *slot=&items->slots[i];
+        if(!slot->remaining)continue;
+        if(slot->remaining>fields){slot->remaining-=fields;continue;}
+        unsigned p=ObjectAddress(i),sector=slot->sector;
+        *slot=(DoomXbandPickupSlot){0};
+        if(i<Count) {
+            if(NativeDrop(fx,p))Put(fx,p+4,Word(fx,p+4)|ItemFlag);
+            continue;
+        }
+        if(sector>=Word(fx,0x9a) || !SectorLinks(fx,sector))return 0;
+        unsigned head=Sectors+sector*SectorStride+12,first=Word(fx,head);
+        /* Its original neighbours can have moved, died or been taken too.
+         * Rebuild both links against the current list, keeping the ROM position. */
+        for(unsigned cur=first;cur;cur=Word(fx,cur))if(cur==p)return 0;
+        Put(fx,p,first);Put(fx,p+2,0);
+        if(first)Put(fx,first+2,p);
+        Put(fx,head,p);
+    }
+    return 1;
+}
+int DoomXbandPickupsValid(const SuperFx *fx,const DoomXbandPickups *items,unsigned rules) {
+    uint8_t linked[Count+FixedCount]={0};
+    int checked=0;
+    for(unsigned i=0;i<Count+FixedCount;i++) {
+        const DoomXbandPickupSlot *slot=&items->slots[i];
+        if(!slot->remaining && !slot->claims) {
+            if(slot->sector)return 0;
+            continue;
+        }
+        if(!checked && !SectorMembership(fx,linked))return 0;
+        checked=1;
+        unsigned p=ObjectAddress(i),type=superfx_ram_peek(fx,p+5),item=superfx_ram_peek(fx,p+4)&ItemFlag;
+        if(!PickupType(p,type))return 0;
+        if(i<Count) {
+            if(!NativeDrop(fx,p))return 0;
+        } else {
+            const uint8_t *xy=Rom(fx,superfx_ram_peek(fx,0x98),Word(fx,p+6),4);
+            unsigned sector;
+            if(!xy || !DoomXbandLevelSector(fx,(int16_t)U16(xy),(int16_t)U16(xy+2),&sector) ||
+               (slot->claims?linked[i]!=sector+1:slot->sector!=sector))return 0;
+        }
+        if(slot->claims) {
+            if(!WeaponStays(rules,type) || slot->claims>3 || slot->remaining || slot->sector || !linked[i] || !item)return 0;
+        } else {
+            if(!(rules&DOOM_XBAND_RESPAWN_ITEMS) || WeaponStays(rules,type) || slot->remaining>DOOM_XBAND_PICKUP_FIELDS)return 0;
+            if(i<Count) {
+                if(!linked[i] || item || slot->sector)return 0;
+            } else if(linked[i] || !item || slot->sector>=Word(fx,0x9a))return 0;
+        }
+    }
+    return 1;
+}
+int DoomXbandLevelDeathmatch(SuperFx *fx,unsigned *out) {
+    if(!DoomXbandEngineSupported(fx) || !SetupBoundary(fx))return 0;
+    unsigned player=Word(fx,0x18c);
+    if(!Movable(player) || Word(fx,player)==65535 ||
+       superfx_ram_peek(fx,player+5)!=0 || Word(fx,0x2c))return 0;
+    uint8_t linked[Count+FixedCount]={0},processed[Count]={0},remove[Count]={0};
+    if(!SectorMembership(fx,linked))return 0;
     unsigned allocated=0,removing=0,processing=0,removing_processed=0;
     for(unsigned i=0;i<Count;i++) {
         unsigned p=Objects+i*Stride;

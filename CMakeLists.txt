@@ -205,6 +205,16 @@ if(WIN32)
     target_sources(DoomSNESRecomp PRIVATE assets/windows/doom.rc)
     set_source_files_properties(assets/windows/doom.rc PROPERTIES
         OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/assets/windows/doom.ico")
+    # Show the same release in Explorer, the launcher and lobby negotiation.
+    if(GAME_RELEASE_VERSION MATCHES "^([0-9]+)[.]([0-9]+)([.]([0-9]+))?$")
+        set(_patch "${CMAKE_MATCH_4}")
+        if(_patch STREQUAL "")
+            set(_patch 0)
+        endif()
+        set_property(SOURCE assets/windows/doom.rc APPEND PROPERTY COMPILE_DEFINITIONS
+            "DOOM_FILE_VERSION=${CMAKE_MATCH_1},${CMAKE_MATCH_2},${_patch},0"
+            "DOOM_VERSION_TEXT=${GAME_RELEASE_VERSION}")
+    endif()
     target_include_directories(DoomSNESRecomp PRIVATE assets/windows)
 endif()
 
@@ -410,6 +420,26 @@ if(BUILD_TESTING)
             target_link_libraries(doom_xband_lobby_test PRIVATE ws2_32 bcrypt)
         endif()
         add_test(NAME doom_xband_lobby COMMAND doom_xband_lobby_test)
+        # A separate process keeps the auth test independent of Winsock setup
+        # by the loopback server, SDL, LAN discovery or the WebSocket client.
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            set(_rnet "${SNESRECOMP_ROOT}/lib/recomp-net")
+            add_executable(doom_xband_signin_test tests/test_doom_xband_signin.c
+                ${_rnet}/src/auth/rnet_auth.c ${_rnet}/src/auth/rnet_sha256.c
+                ${_rnet}/src/platform/rnet_platform.c)
+            target_include_directories(doom_xband_signin_test PRIVATE ${_rnet}/include ${_rnet}/src)
+            if(WIN32)
+                target_link_libraries(doom_xband_signin_test PRIVATE ws2_32 bcrypt)
+            else()
+                find_package(Threads REQUIRED)
+                target_link_libraries(doom_xband_signin_test PRIVATE Threads::Threads)
+            endif()
+            add_test(NAME doom_xband_signin COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_doom_xband_signin.py"
+                "$<TARGET_FILE:doom_xband_signin_test>")
+            set_tests_properties(doom_xband_signin PROPERTIES TIMEOUT 40)
+        endif()
         add_executable(doom_xband_hud_test tests/test_doom_xband_hud.c src/doom_xband_hud.c
             ${SNESRECOMP_ROOT}/runner/src/snes_overlay_draw.c)
         target_include_directories(doom_xband_hud_test PRIVATE src ${SNESRECOMP_ROOT}/runner/src)
@@ -453,6 +483,7 @@ if(BUILD_TESTING)
     if(WIN32)
         target_link_libraries(doom_xband_link_test PRIVATE ws2_32 bcrypt)
     endif()
+    add_test(NAME doom_xband_ballot COMMAND doom_xband_link_test --ballot)
     add_executable(doom_xband_controls_test tests/test_doom_xband_controls.c src/doom_xband_controls.c)
     target_include_directories(doom_xband_controls_test PRIVATE src)
     add_test(NAME doom_xband_controls COMMAND doom_xband_controls_test)
@@ -728,7 +759,7 @@ if(BUILD_TESTING)
         add_executable(doom_lobby_sounds_test tests/test_doom_lobby_sounds.cpp)
         target_compile_features(doom_lobby_sounds_test PRIVATE cxx_std_17)
         target_compile_definitions(doom_lobby_sounds_test PRIVATE DOOM_XBAND_EXPERIMENT=1)
-        target_include_directories(doom_lobby_sounds_test PRIVATE "${RECOMP_UI_ROOT}/src/common/backends/imgui")
+        target_include_directories(doom_lobby_sounds_test PRIVATE src "${RECOMP_UI_ROOT}/src/common/backends/imgui")
         add_test(NAME doom_lobby_sounds COMMAND doom_lobby_sounds_test "${CMAKE_SOURCE_DIR}/launcher_assets")
     endif()
     target_include_directories(doom_rotations_test PRIVATE src)

@@ -83,7 +83,7 @@ static unsigned WeaponPickup(const SuperFx *f,unsigned p,const DoomXbandPlayerCo
     return 0;
 }
 int DoomXbandNativeBotThink(DoomXbandNativeBot *b,const SuperFx *f,const DoomXbandEngineState *s,
-    const DoomXbandLevel *level,unsigned actor,DoomXbandCommand *out) {
+    const DoomXbandLevel *level,const DoomXbandPickups *pickups,unsigned actor,DoomXbandCommand *out) {
     if(!b || !out || !s || !level || actor>1 || s->mode>DOOM_XBAND_COOPERATIVE ||
        (s->mode==DOOM_XBAND_DEATHMATCH && !level->deathmatch_count) ||
        level->deathmatch_count>DOOM_XBAND_MAX_STARTS || s->tick_open || s->damage_open || !DoomXbandEngineSupported(f))return 0;
@@ -141,7 +141,8 @@ int DoomXbandNativeBotThink(DoomXbandNativeBot *b,const SuperFx *f,const DoomXba
     int pickup_x=0,pickup_y=0,pickup=0;
     const DoomXbandPlayerContext *inventory=&s->players[actor];
     if(b->weapon_retry)b->weapon_retry--;else b->weapon_skip=0;
-    if(b->weapon_goal && (!WeaponPickup(f,b->weapon_goal,inventory,!cooperative,&pickup_x,&pickup_y) ||
+    if(b->weapon_goal && (DoomXbandPickupClaimed(pickups,b->weapon_goal,actor) ||
+       !WeaponPickup(f,b->weapon_goal,inventory,!cooperative,&pickup_x,&pickup_y) ||
        abs(pickup_x-x)+abs(pickup_y-y)>(cooperative?512:1536) ||
        (cooperative && (leader_distance>768 || abs(pickup_x-(int16_t)Word(f,human+8))+abs(pickup_y-(int16_t)Word(f,human+12))>768)))) {
         b->weapon_goal=0;b->weapon_ticks=0;
@@ -149,6 +150,7 @@ int DoomXbandNativeBotThink(DoomXbandNativeBot *b,const SuperFx *f,const DoomXba
     if(!b->weapon_goal && b->ticks%16==1 && (!cooperative || leader_distance<=768)) {
         unsigned best=~0u;
         for(unsigned p=0x5a8e;p<0x6f06;p+=p<0x6966?38:8) {
+            if(DoomXbandPickupClaimed(pickups,p,actor))continue;
             int px,py;unsigned utility=WeaponPickup(f,p,inventory,!cooperative,&px,&py);if(p==b->weapon_skip || !utility)continue;
             unsigned distance=(unsigned)(abs(px-x)+abs(py-y));
             if(distance>(cooperative?512:1536) || distance*32/utility>=best ||

@@ -20,6 +20,7 @@ int DoomXbandRuntimeGameplayActive(void);
 uint32_t DoomXbandRuntimeFilterInput(uint32_t inputs);
 int DoomXbandRuntimeCampaignComplete(void);
 int DoomXbandRuntimeLinkEnded(void);
+int DoomXbandRuntimePeerLeft(void);
 #ifdef __cplusplus
 }
 #endif

@@ -1,4 +1,5 @@
 #include "doom_xband_engine.h"
+#include "doom_xband_settings.h"
 #include "snes/superfx.h"
 #include "crc32.h"
 #include <string.h>
@@ -45,6 +46,7 @@ int DoomXbandPlayerApply(SuperFx *fx,const DoomXbandPlayerContext *p) {
 }
 static int StateValid(const DoomXbandEngineState *s) {
     return s && s->active<2 && s->local_view<2 && s->mode<=DOOM_XBAND_COOPERATIVE &&
+        s->pickup_rules<=DOOM_XBAND_PICKUP_MASK &&
         (s->frag_limit==0 || s->frag_limit==5 || s->frag_limit==10 || s->frag_limit==20) && s->damage_open<2 && s->damage_owner<2 && s->scored_dead<4 && s->tick_open<2 && Object(s->players[0].object) &&
         Object(s->players[1].object) && s->players[0].object!=s->players[1].object;
 }
@@ -158,7 +160,9 @@ int DoomXbandTickNext(SuperFx *fx,DoomXbandEngineState *s,DoomXbandTick *tick) {
 int DoomXbandEngineSave(const DoomXbandEngineState *s,uint8_t *out,size_t cap) {
     if(!out || cap<DOOM_XBAND_ENGINE_WIRE_SIZE || !StateValid(s) || s->damage_open || s->tick_open)return 0;
     uint8_t data[DOOM_XBAND_ENGINE_WIRE_SIZE]={0};memcpy(data,"DXB3",4);
-    data[4]=3;data[5]=(uint8_t)s->active;data[6]=(uint8_t)s->local_view;data[7]=(uint8_t)(s->scored_dead|(s->mode<<2)|((s->frag_limit==5?1:s->frag_limit==10?2:s->frag_limit==20?3:0)<<3));
+    data[4]=3;data[5]=(uint8_t)s->active;data[6]=(uint8_t)s->local_view;
+    unsigned finish=s->frag_limit==5?1:s->frag_limit==10?2:s->frag_limit==20?3:0;
+    data[7]=(uint8_t)(s->scored_dead|(s->mode<<2)|(finish<<3)|(s->pickup_rules<<5));
     for(unsigned i=0;i<8;i++)data[8+i]=(uint8_t)(s->ticks>>(8*i));
     for(unsigned i=0;i<2;i++) {
         const DoomXbandPlayerContext *p=&s->players[i];uint8_t *d=data+16+i*110;
@@ -169,9 +173,10 @@ int DoomXbandEngineSave(const DoomXbandEngineState *s,uint8_t *out,size_t cap) {
 }
 int DoomXbandEngineLoad(DoomXbandEngineState *out,const uint8_t *d,size_t size) {
     if(!out || !d || size!=DOOM_XBAND_ENGINE_WIRE_SIZE || memcmp(d,"DXB3",4) ||
-       d[4]!=3 || d[7]>31 || crc32_compute(d,236)!=Read32(d+236))return 0;
+       d[4]!=3 || (d[7]>>5)>DOOM_XBAND_PICKUP_MASK || crc32_compute(d,236)!=Read32(d+236))return 0;
     DoomXbandEngineState s={0};s.active=d[5];s.local_view=d[6];s.scored_dead=d[7]&3;s.mode=(d[7]>>2)&1;
-    static const unsigned limits[]={0,5,10,20};s.frag_limit=limits[d[7]>>3];
+    static const unsigned limits[]={0,5,10,20};s.frag_limit=limits[(d[7]>>3)&3];
+    s.pickup_rules=d[7]>>5;
     for(unsigned i=0;i<8;i++)s.ticks|=(uint64_t)d[8+i]<<(8*i);
     for(unsigned i=0;i<2;i++) {
         DoomXbandPlayerContext *p=&s.players[i];const uint8_t *b=d+16+i*110;

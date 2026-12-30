@@ -1,2 +1,29 @@
 // Keep the executable icon identical in the setup and playable builds.
 IDI_DOOM ICON "doom.ico"
+
+#ifdef DOOM_FILE_VERSION
+#define DOOM_STRING_INNER(v) #v
+#define DOOM_STRING(v) DOOM_STRING_INNER(v)
+1 VERSIONINFO
+FILEVERSION DOOM_FILE_VERSION
+PRODUCTVERSION DOOM_FILE_VERSION
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "DoomSNESRecomp"
+            VALUE "FileVersion", DOOM_STRING(DOOM_VERSION_TEXT)
+            VALUE "OriginalFilename", "DoomSNESRecomp.exe"
+            VALUE "ProductName", "DoomSNESRecomp"
+            VALUE "ProductVersion", DOOM_STRING(DOOM_VERSION_TEXT)
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+#endif

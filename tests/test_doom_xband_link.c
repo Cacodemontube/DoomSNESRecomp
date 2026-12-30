@@ -1,5 +1,6 @@
 #include "doom_xband_link.h"
 #include "doom_xband_level.h"
+#include "doom_xband_settings.h"
 #include "doom_xband_ballot.h"
 #include "doom_xband_udp.h"
 #include "platform/rnet_platform.h"
@@ -372,6 +373,9 @@ static void BallotTest(int confirm,int same,unsigned difficulty) {
     CHECK(DoomXbandBallotSetDifficulty(a,difficulty));
     unsigned limit=difficulty==0?0:difficulty==1?5:difficulty==2?10:20;
     CHECK(DoomXbandBallotSetFragLimit(a,limit));
+    unsigned rules=difficulty&3;
+    CHECK(!DoomXbandBallotSetPickupRules(b,1) && !DoomXbandBallotSetPickupRules(a,4));
+    CHECK(DoomXbandBallotSetPickupRules(a,rules));
     CHECK(!DoomXbandBallotSetFragLimit(b,5) && !DoomXbandBallotSetFragLimit(a,7));
     CHECK(!DoomXbandBallotSetDifficulty(b,4) && !DoomXbandBallotSetDifficulty(a,5));
     DoomXbandBallotPump(a,60000);CHECK(!DoomXbandBallotFailed(a) && DoomXbandBallotSeconds(a)==15);
@@ -404,6 +408,8 @@ static void BallotTest(int confirm,int same,unsigned difficulty) {
     CHECK(DoomXbandBallotDifficulty(a)==difficulty && DoomXbandBallotDifficulty(b)==difficulty);
     CHECK(DoomXbandBallotFragLimit(a)==limit && DoomXbandBallotFragLimit(b)==limit);
     CHECK(!DoomXbandBallotSetFragLimit(a,0));
+    CHECK(DoomXbandBallotPickupRules(a)==rules && DoomXbandBallotPickupRules(b)==rules);
+    CHECK(!DoomXbandBallotSetPickupRules(a,0));
     CHECK(!DoomXbandBallotSetDifficulty(a,(difficulty+1)%5));
     const DoomXbandVote *v0=DoomXbandBallotVote(a),*v1=DoomXbandBallotVote(b);
     CHECK(v0->lottery.selected==v1->lottery.selected && v0->locked==3 && v1->locked==3);
@@ -417,6 +423,29 @@ static void BallotTest(int confirm,int same,unsigned difficulty) {
     CHECK(!memcmp(out,native,sizeof(native)) && v1->lottery.selected==v0->lottery.selected);
     unsigned sent=host.sent;DoomXbandBallotPlaying(a);DoomXbandBallotPump(a,100000);CHECK(host.sent==sent);
     CHECK(host.loss+guest.loss>0 && host.duplicates+guest.duplicates>0);
+    DoomXbandBallotDestroy(a);DoomXbandBallotDestroy(b);free(q);
+}
+static void BallotReturn(void) {
+    Queue *q=calloc(2,sizeof(*q));CHECK(q);
+    Endpoint host={.own=q,.peer=q+1,.sent=5,.noisy=1},guest={.own=q+1,.peer=q};
+    DoomXbandLinkIO hi={&host,Send,Receive},gi={&guest,Send,Receive};
+    uint8_t key[32]={9};
+    DoomXbandBallot *a=DoomXbandBallotCreate(0,42,key,&hi,1000),
+                    *b=DoomXbandBallotCreate(1,42,key,&gi,1000);CHECK(a && b);
+    DoomXbandBallotPump(a,1020);
+    DoomXbandBallotPollReturn(b);
+    CHECK(!DoomXbandBallotConnected(b) && !DoomXbandBallotPeerReturned(b));
+    CHECK(host.sent==6 && q[1].count==0);
+    DoomXbandBallotReturn(a);
+    CHECK(host.loss==1 && q[1].count>0);
+    DoomXbandBallotPollReturn(b);
+    CHECK(DoomXbandBallotPeerReturned(b) && !DoomXbandBallotFailed(b));
+    DoomXbandBallotDestroy(b);
+    // Delayed notifications from the previous room must not close a rematch.
+    b=DoomXbandBallotCreate(1,43,key,&gi,1200);CHECK(b);
+    Push(q+1,host.last.bytes,host.last.size);
+    DoomXbandBallotPump(b,1300);
+    CHECK(!DoomXbandBallotPeerReturned(b));
     DoomXbandBallotDestroy(a);DoomXbandBallotDestroy(b);free(q);
 }
 static void BallotTimeout(void) {
@@ -435,6 +464,7 @@ static void BallotUdp(SuperFx *fx,const char *fixture) {
     DoomXbandLinkIO hi=DoomXbandUdpIO(host),gi=DoomXbandUdpIO(guest),si=DoomXbandUdpIO(stranger);
     DoomXbandBallot *a=DoomXbandBallotCreate(0,id,key,&hi,now),*b=DoomXbandBallotCreate(1,id,key,&gi,now),
                     *bad=DoomXbandBallotCreate(1,id,wrong,&si,now);CHECK(a && b && bad);
+    CHECK(DoomXbandBallotSetPickupRules(a,DOOM_XBAND_PICKUP_MASK));
     DoomXbandBallotPump(bad,now);
     for(unsigned i=0;i<10;i++){rnet_os_sleep_micros(1000);DoomXbandBallotPump(a,DoomXbandUdpNow());}
     CHECK(!DoomXbandUdpConnected(host));DoomXbandBallotDestroy(bad);
@@ -449,7 +479,14 @@ static void BallotUdp(SuperFx *fx,const char *fixture) {
     hi=DoomXbandBallotTransfer(a);gi=DoomXbandBallotTransfer(b);
     /* No close/rebind: actual native seed transfer, input and world updates
      * continue through the same pinned sockets and ballot IO wrappers. */
-    DoomXbandSimulation *sim=Seed(fx,fixture);CHECK(sim);
+    CHECK(DoomXbandBallotPickupRules(b)==DOOM_XBAND_PICKUP_MASK);
+    DoomXbandSimulation *base=Seed(fx,fixture);
+    DoomXbandEngineState seed=*DoomXbandSimulationState(base);
+    memcpy(fx->ram,DoomXbandSimulationCore(base)->ram,65536);DoomXbandSimulationDestroy(base);
+    seed.pickup_rules=DoomXbandBallotPickupRules(a);
+    DoomXbandStart shotgun={3264,-3872,0};
+    CHECK(DoomXbandLevelPlacePlayer(fx,&shotgun,&seed.players[0]));
+    DoomXbandSimulation *sim=DoomXbandSimulationCreate(fx,&seed,&seed.players[0]);CHECK(sim);
     now=DoomXbandUdpNow();DoomXbandLink *left=DoomXbandLinkHost(sim,id,key,&hi,2,now),
         *right=DoomXbandLinkGuest(fx,id,key,&gi,2,now);CHECK(left && right);
     uint64_t began=now;unsigned playing=0;
@@ -459,17 +496,26 @@ static void BallotUdp(SuperFx *fx,const char *fixture) {
         CHECK(DoomXbandLinkStatus(left)!=DOOM_XBAND_LINK_FAILED && DoomXbandLinkStatus(right)!=DOOM_XBAND_LINK_FAILED);
         if(DoomXbandLinkStatus(left)==DOOM_XBAND_LINK_PLAYING && DoomXbandLinkStatus(right)==DOOM_XBAND_LINK_PLAYING) {
             playing=1;DoomXbandBallotPlaying(a);DoomXbandBallotPlaying(b);
-            DoomXbandTickInput neutral={0};
-            if(DoomXbandLinkWorld(left)->ticks<30){CHECK(DoomXbandLinkInput(left,&neutral)>=0);CHECK(DoomXbandLinkAdvance(left)>=0);}
+            DoomXbandTickInput neutral={0},strafe={0x10,1920,0,2};
+            if(DoomXbandLinkWorld(left)->ticks<30){CHECK(DoomXbandLinkInput(left,&strafe)>=0);CHECK(DoomXbandLinkAdvance(left)>=0);}
             if(DoomXbandLinkWorld(right)->ticks<30){CHECK(DoomXbandLinkInput(right,&neutral)>=0);CHECK(DoomXbandLinkAdvance(right)>=0);}
             if(DoomXbandLinkWorld(left)->ticks==30 && DoomXbandLinkWorld(right)->ticks==30)break;
         }
         CHECK(now-began<5000);rnet_os_sleep_micros(1000);
     }
     CHECK(playing && DoomXbandLinkWorldCrc(left)==DoomXbandLinkWorldCrc(right));
+    CHECK(DoomXbandLinkWorld(left)->pickup_rules==DOOM_XBAND_PICKUP_MASK &&
+          DoomXbandLinkWorld(right)->pickup_rules==DOOM_XBAND_PICKUP_MASK);
+    CHECK((DoomXbandLinkWorld(right)->players[0].hud[9]&4) && !(DoomXbandLinkWorld(right)->players[1].hud[9]&4));
+    uint8_t *saved=malloc(DOOM_XBAND_SIMULATION_WIRE_SIZE);CHECK(saved);
+    CHECK(DoomXbandLinkSave(right,saved,DOOM_XBAND_SIMULATION_WIRE_SIZE));
+    DoomXbandSimulation *received=DoomXbandSimulationRestore(fx,saved,DOOM_XBAND_SIMULATION_WIRE_SIZE);CHECK(received);
+    CHECK(DoomXbandPickupClaimed(DoomXbandSimulationPickups(received),0x6966,0));
+    CHECK(!DoomXbandPickupClaimed(DoomXbandSimulationPickups(received),0x6966,1));
+    DoomXbandSimulationDestroy(received);free(saved);
     DoomXbandLinkDestroy(left);DoomXbandLinkDestroy(right);DoomXbandBallotDestroy(a);DoomXbandBallotDestroy(b);
     DoomXbandUdpClose(host);DoomXbandUdpClose(guest);DoomXbandUdpClose(stranger);
-    puts("In-game ballot UDP: wrong-key greeting refused, authenticated peer pinned, same-socket native seed/input takeover and 30 matching world updates passed");
+    puts("In-game ballot UDP: authenticated vote, shared pickup rules and a persistent shotgun claim agree after 30 updates");
 }
 static void ModeHandshakeTests(SuperFx *fx,const char *path) {
     for(unsigned host_mode=0;host_mode<2;host_mode++)for(unsigned guest_mode=0;guest_mode<2;guest_mode++) {
@@ -499,6 +545,10 @@ static void ModeHandshakeTests(SuperFx *fx,const char *path) {
     puts("Mode handshake: deathmatch/co-op bootstrap agree and preserve mode; both mismatch directions reject before guest world creation");
 }
 int main(int argc,char **argv) {
+    if(argc==2 && !strcmp(argv[1],"--ballot")) {
+        BallotTest(1,0,2);BallotTest(1,1,2);BallotTimeout();BallotReturn();
+        return 0;
+    }
     CHECK(argc==3);FILE *f=fopen(argv[1],"rb");CHECK(f);
     uint8_t *rom=malloc(0x200000),*ram=malloc(65536);CHECK(rom && ram);
     CHECK(fread(rom,1,0x200000,f)==0x200000 && fgetc(f)==EOF);fclose(f);

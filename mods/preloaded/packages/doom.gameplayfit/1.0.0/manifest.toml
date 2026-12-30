@@ -1,0 +1,25 @@
+format_version = 1
+id = "doom.gameplayfit"
+version = "1.0.0"
+name = "Fit Gameplay to Window"
+author = "DoomSNESRecomp contributors"
+description = "Use more of the window during gameplay while keeping the original proportions."
+license = "PolyForm-Noncommercial-1.0.0"
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "doom-y"
+rom_sha256 = "d45e26eb10c323ecd480e5f2326b223e29264c3adde67f48f0d2791128e519e8"
+
+[[feature]]
+id = "fit-gameplay"
+name = "Fit Gameplay to Window"
+description = "Enlarge the game view and status bar together without stretching or cutting them off. The title, story and intermission screens stay at their original size."
+group = "Presentation"
+default_enabled = false
+presentation_only = true
+
+[[plugin]]
+feature = "fit-gameplay"
+id = "doom.gameplayfit.viewport"

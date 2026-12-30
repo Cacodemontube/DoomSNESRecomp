@@ -717,7 +717,7 @@ static inline const uint8_t *DoomResolutionNativeRows(unsigned scale) {
 #undef DOOM_ROW_4
 
 static inline void DoomResolutionPlane(DoomResolutionScene *scene,
-    const uint8_t *rom, unsigned sector_index, bool ceiling,
+    const uint8_t *rom, unsigned sector_index, bool ceiling, double entry_depth,
     unsigned angle, double rx, unsigned x, int from, int to,
     unsigned scale, uint8_t *dst, size_t pitch,
     const uint32_t palettes[144][256], const bool visible[144], double *depths) {
@@ -738,16 +738,20 @@ static inline void DoomResolutionPlane(DoomResolutionScene *scene,
         double plane_depth = INFINITY;
         if (ceiling && (sector[0] & 0x80)) {
             int sky_y = DoomResolutionPixelFloor((y + 0.5) / scale - scene->horizon_offset);
+            /* Looking above the native image must not wrap into the bottom
+             * of the panorama, which contains unrelated palette indices. */
+            if (sky_y < 0) sky_y = 0;
             color = rom[DoomSkyRomOffset((uint16_t)angle,
                 sky_x, (unsigned)sky_y, scene->sky2)];
-            /* Sky is drawn at infinity, but its sector ceiling still clips
-             * objects behind that plane. This depth is consumed only by
-             * sprite composition; world/sky portal drawing stays unchanged. */
-            if(depths) {
-
+            /* A lowered sky still hides objects beyond its ceiling. Extending
+             * that plane toward the eye can put it inside an earlier room
+             * (e.g. the E1M1 stairs). It cannot occlude a sprite in front of
+             * the portal where this ray entered the sky sector. */
+            if (depths) {
                 double sy=(y+0.5)/scale-DOOM_RES_HORIZON-scene->horizon_offset;
                 plane_depth=cached ? cached_depth[y] :
                     fabs(sy)>1e-9 ? fabs(height*DOOM_RES_VERTICAL_FOCAL/sy) : 7168;
+                if (plane_depth < entry_depth) plane_depth = entry_depth;
             }
         } else {
 
@@ -938,9 +942,10 @@ static inline void DoomResolutionRasterColumnRetained(DoomResolutionScene *scene
         int fy = DoomResolutionClipY(floor_z - scene->view_z, depth, scale, top, bottom, scene->horizon_offset);
         /* Native BUILD flags distinguish a sky portal from a real ceiling
          * clip. A sky portal must leave room for taller walls behind it. */
-        if(seg->flags&0x20)DoomResolutionPlane(scene, rom, seg->near_sector, true, angle, rx, x,
+        if(seg->flags&0x20)DoomResolutionPlane(scene, rom, seg->near_sector, true,
+            i ? hits[i-1].depth : 0, angle, rx, x,
             top, cy, scale, dst, pitch, palettes, visible, depths);
-        if(seg->flags&0x40)DoomResolutionPlane(scene, rom, seg->near_sector, false, angle, rx, x,
+        if(seg->flags&0x40)DoomResolutionPlane(scene, rom, seg->near_sector, false, 0, angle, rx, x,
             fy, bottom, scale, dst, pitch, palettes, visible, depths);
         if (seg->flags & 1) {
             DoomResolutionWall(scene, rom, rom_size, seg, 0, source_ray, depth,

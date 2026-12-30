@@ -40,7 +40,8 @@ static unsigned reset_calls, begin_calls, end_calls, draw_calls;
 static bool configured_wide, configured_interpolation;
 static unsigned configured_width, ended_number;
 static float drawn_alpha;
-static SNESModActivationCallback plugin_callbacks[5], reset_callback;
+static SNESModActivationCallback plugin_callbacks[6], reset_callback;
+static bool fit_enabled;
 static bool mirror_enabled, configured_mirror;
 static unsigned mirrored_frames;
 void DoomRendererSetMirror(bool enabled) { configured_mirror=enabled; }
@@ -73,6 +74,7 @@ int snes_mod_register_presentation_plugin(const char *id,
     else if (!strcmp(id, "doom.presentation.resolution")) index = 2;
     else if (!strcmp(id, "doom.presentation.automap")) index = 3;
     else if (!strcmp(id, "doom.mirror.world")) index = 4;
+    else if (!strcmp(id, "doom.gameplayfit.viewport")) index = 5;
     else { CHECK(0 && "unexpected presentation plugin id"); return 0; }
     CHECK(!plugin_callbacks[index]);
     plugin_callbacks[index] = callback;
@@ -88,6 +90,10 @@ int snes_mod_register_reset_callback(SNESModActivationCallback callback) {
 }
 
 int snes_mod_runtime_feature_enabled_c(const char *package, const char *feature) {
+    if (package && !strcmp(package,"doom.gameplayfit")) {
+        CHECK(!strcmp(feature, "fit-gameplay"));
+        return fit_enabled;
+    }
     if (package && !strcmp(package,"doom.mirror")) {
         CHECK(!strcmp(feature,"mirror-mode"));
         return mirror_enabled;
@@ -227,7 +233,7 @@ static void SetOptions(bool wide, const char *aspect, bool fps, const char *rate
 }
 
 static void settings_tests(void) {
-    CHECK(registered_plugins == 5 && registered_reset == 1);
+    CHECK(registered_plugins == 6 && registered_reset == 1);
     int width, height;
     transparent_enabled=true;plugin_callbacks[3]();
     DoomPresentationPrepare(1920,1080,&width,&height);
@@ -399,6 +405,71 @@ static void wide_transition_tests(void) {
     }
     resolution_enabled=false;resolution_option="2";expected_field=NULL;DoomPresentationReset();
 }
+static void gameplay_fit_tests(void) {
+    uint8_t ram[64] = {0};
+    machine.ram = ram;
+    int w, h;
+    double x, y;
+    g_config.display_aspect = kSnesDisplayAspect_Crt4x3;
+    SetOptions(false, "Fit", false, "Auto");
+    DoomPresentationPrepare(960, 720, &w, &h);
+    ram[0x2c] = 0x7f;
+    DoomPresentationEnd(NULL, 1);
+    CHECK(!DoomPresentationFrameRegion(w, h).width); /* opt in separately */
+    fit_enabled = true;
+    plugin_callbacks[5]();
+    CHECK(!DoomPresentationKeepDebt()); /* no extra world replay */
+    SnesDisplayViewport r = DoomPresentationFrameRegion(w, h), out;
+    CHECK(w == 256 && h == 224 && r.x == 20 && r.y == 23 && r.width == 216 && r.height == 176);
+    DoomPresentationViewport(r.width, r.height, 960, 720, &out);
+    CHECK(out.width == 960 && out.height == 670 && out.x == 0 && out.y == 25);
+    CHECK(DoomPresentationMapPointer(480, 360, 960, 720, &x, &y));
+    CHECK(x == 128 && y == 111);
+    CHECK(!DoomPresentationMapPointer(480, 24, 960, 720, &x, &y));
+    CHECK(!DoomPresentationMapPointer(0, 695, 960, 720, &x, &y));
+    CHECK(DoomPresentationMapPointer(0, 25, 960, 720, &x, &y));
+    CHECK(x == 20 && y == 23);
+
+    /* A paused level keeps its size even without any enhanced renderer. */
+    ram[0x2c] = 0xbf;
+    ram[0x2d] = ram[0x2f] = 8;
+    DoomPresentationEnd(NULL, 90);
+    CHECK(DoomPresentationFrameRegion(w, h).height == 176);
+    g_config.display_aspect = kSnesDisplayAspect_SquarePixels8x7;
+    DoomPresentationViewport(r.width, r.height, 960, 720, &out);
+    CHECK(out.width == 884 && out.height == 720);
+    g_config.display_aspect = kSnesDisplayAspect_Crt4x3;
+
+    SetOptions(true, "16:9", true, "60");
+    for (int scale = 1; scale <= 4; ++scale) {
+        resolution_enabled = scale > 1;
+        resolution_option = scale == 4 ? "4" : scale == 3 ? "3" : "2";
+        DoomPresentationPrepare(1920, 1080, &w, &h);
+        r = DoomPresentationFrameRegion(w, h);
+        CHECK(r.x == 20 * scale && r.y == 23 * scale);
+        CHECK(r.width == 302 * scale && r.height == 176 * scale);
+        DoomPresentationViewport(r.width, r.height, 1920, 1080, &out);
+        CHECK(out.width == 1920 && out.height == 961);
+        CHECK(DoomPresentationMapPointer(960, out.y + out.height * 0.5, 1920, 1080, &x, &y));
+        CHECK(x == 128 && y == 111);
+        /* A full host overlay still uses the original presentation policy. */
+        DoomPresentationViewport(w, h, 1920, 1080, &out);
+        CHECK(out.width == 1920 && out.height == 1080);
+    }
+    ram[0x2d] = ram[0x2f] = 0;
+    DoomPresentationEnd(NULL, 106);
+    CHECK(DoomPresentationFrameRegion(w, h).width); /* native level fade */
+    DoomPresentationEnd(NULL, 122);
+    CHECK(!DoomPresentationFrameRegion(w, h).width); /* intermission */
+    ram[0x2c] = 0x7f;
+    DoomPresentationEnd(NULL, 200);
+    DoomPresentationReset();
+    CHECK(!DoomPresentationFrameRegion(w, h).width); /* reboot to title */
+    fit_enabled = resolution_enabled = false;
+    resolution_option = "2";
+    machine.ram = NULL;
+}
+
 int main(void) {
     machine.cart = &cart;
     cart.superfx = &fx;
@@ -474,6 +545,7 @@ int main(void) {
     mirror_enabled=false;DoomPresentationBeforeFrame();CHECK(!configured_mirror);
     free(music_native);free(music_output);
     free(music_reference);expected_field=NULL;
+    gameplay_fit_tests();
     puts("Doom presentation: mod queries, startup/resize policy, and guarded fallback passed");
     return 0;
 }

@@ -484,3 +484,425 @@ index eea8cd8..6af7344 100644
  
      rnet_lan_direct_guest_close(&guest);
      rnet_lan_direct_host_close(&host);
+diff --git a/src/auth/rnet_auth.c b/src/auth/rnet_auth.c
+index 71a4153..d011f93 100644
+--- a/src/auth/rnet_auth.c
++++ b/src/auth/rnet_auth.c
+@@ -5,24 +5,26 @@
+  * uses for its off-thread connect, and it is why a login cannot stall a frame.
+  */
+
++#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
++#define _POSIX_C_SOURCE 200809L
++#endif
++
+ #include "recomp_net/auth.h"
++#include "../platform/rnet_platform.h"
+ #include "rnet_open_url.h"
+ #include "rnet_sha256.h"
+
+ #include <ctype.h>
+ #include <stdint.h>
++#include <stdatomic.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+
+ #if defined(_WIN32)
+-#include <winsock2.h>
+-#include <ws2tcpip.h>
+ #include <process.h>
+ #include <windows.h>
+-#define close closesocket
+-typedef HANDLE auth_thread_t;
+ #else
+ #include <arpa/inet.h>
+ #include <netdb.h>
+@@ -30,8 +32,8 @@ typedef HANDLE auth_thread_t;
+ #include <pthread.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
++#include <sys/time.h>
+ #include <unistd.h>
+-typedef pthread_t auth_thread_t;
+ #endif
+
+ #define SECRET_MAX 96
+@@ -41,15 +43,14 @@ typedef pthread_t auth_thread_t;
+
+ /* What the worker is doing. The launcher polls rnet_account_state(). */
+ enum { JOB_NONE = 0, JOB_LOGIN, JOB_SESSION, JOB_SET_HANDLE, JOB_SIGN_OUT };
++enum { WORKER_IDLE = 0, WORKER_RUNNING, WORKER_RETRY };
+
+ static struct {
+     char host[192];
+     int  port;
+
+-    /* Published to the launcher. Written by the worker, read on the UI
+-     * thread; single-writer plus aligned word stores, which is what the
+-     * lobby client already relies on for its connect flags. */
+-    volatile int state;       /* RNET_ACCOUNT_* */
++    /* Publish the account fields before the UI observes a state change. */
++    atomic_int state;       /* RNET_ACCOUNT_* */
+     /* 0 = not known to be unavailable, i.e. offer sign-in and let the first
+      * /auth/discord/start settle it; 1 = the server answered 503 and does not
+      * do logins at all.
+@@ -61,10 +62,8 @@ static struct {
+      * to the chooser saw "no sign-in" and skipped past it; backing out and
+      * re-entering worked, because by then the browser page had pumped. Zero
+      * now means the right thing without anyone having to initialise it. */
+-    volatile int unavailable;
+-    /* Set to abandon an in-flight login so a Retry can start a fresh one. */
+-    volatile int cancel;
+-    volatile int busy;
++    atomic_int unavailable;
++    atomic_int busy;        /* WORKER_* */
+
+     char secret[SECRET_MAX];
+     char session[SESSION_MAX];
+@@ -77,15 +76,14 @@ static struct {
+     char pair_code[128];
+     char pending_handle[NAME_MAX_LEN];
+
+-    int job;
+-    int thread_valid;
+-    auth_thread_t thread;
+     int initialized;
+     int tried_stored_key;
+ } g;
+
+ /* ---- small helpers ------------------------------------------------------ */
+
++static int retry_requested(void) { return g.busy == WORKER_RETRY; }
++
+ static void set_err(const char *e) {
+     snprintf(g.error, sizeof(g.error), "%s", e ? e : "");
+ }
+@@ -122,6 +120,7 @@ static int json_str(const char *json, const char *key, char *out, size_t cap) {
+         }
+         out[o++] = *p++;
+     }
++    if (*p != '"') { out[0] = '\0'; return 0; }
+     out[o] = '\0';
+     return o > 0;
+ }
+@@ -251,14 +250,16 @@ static void secret_load(void) {
+         sp = strchr(line, ' ');
+         if (!sp) return;            /* malformed: no id/secret separator */
+         *sp = '\0';
+-        snprintf(g.player_id, sizeof(g.player_id), "%s", line);
+-        snprintf(g.secret, sizeof(g.secret), "%s", sp + 1);
+-    }
+-    /* Migrate forward so the next run finds it in the stable place. The old
+-     * file is deliberately left alone: it is a credential, and deleting one
+-     * on the strength of a write we have not confirmed is the wrong order. */
+-    if (from_legacy && g.secret[0])
+-        secret_store(g.player_id, g.secret);
++        const size_t id_len = (size_t)(sp - line);
++        const size_t key_len = strlen(sp + 1);
++        if (!id_len || id_len >= sizeof(g.player_id) ||
++            !key_len || key_len >= sizeof(g.secret)) return;
++        memcpy(g.player_id, line, id_len + 1);
++        memcpy(g.secret, sp + 1, key_len + 1);
++        /* Keep the original file and in-memory copy even if migration fails.
++         * Use the line as input because secret_store writes both g buffers. */
++        if (from_legacy) secret_store(line, sp + 1);
++    }
+ }
+
+ static void secret_store(const char *player_id, const char *secret) {
+@@ -293,7 +294,8 @@ static int http_post(const char *path, const char *json, char *body, size_t cap)
+     struct addrinfo hints, *res = NULL, *ai;
+     char portstr[16], req[2048];
+     char buf[4096];
+-    int fd = -1, status = -1;
++    rnet_socket fd = RNET_SOCKET_INVALID;
++    int status, request_size, sent;
+     size_t total = 0;
+     const char *hdr_end;
+
+@@ -304,17 +306,18 @@ static int http_post(const char *path, const char *json, char *body, size_t cap)
+     hints.ai_socktype = SOCK_STREAM;
+     if (getaddrinfo(g.host, portstr, &hints, &res) != 0 || !res) return -1;
+     for (ai = res; ai; ai = ai->ai_next) {
+-        fd = (int)socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+-        if (fd < 0) continue;
++        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
++        if (!rnet_os_socket_valid(fd)) continue;
+         if (connect(fd, ai->ai_addr, (int)ai->ai_addrlen) == 0) break;
+-        close(fd);
+-        fd = -1;
++        rnet_os_socket_destroy(&fd);
+     }
+     /* Bound the exchange. There was no timeout at all, so a server that
+      * accepted the connection and then said nothing parked this worker
+      * thread forever -- and with it any hope of the launcher ever answering
+      * "am I signed in?". Retries are worthless if one attempt can hang. */
+-    if (fd >= 0) {
++    freeaddrinfo(res);
++    if (!rnet_os_socket_valid(fd)) return -2;
++    {
+ #if defined(_WIN32)
+         DWORD tv = 5000;
+ #else
+@@ -325,20 +328,26 @@ static int http_post(const char *path, const char *json, char *body, size_t cap)
+         (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+         (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
+     }
+-    freeaddrinfo(res);
+-    if (fd < 0) return -2;
+
+-    snprintf(req, sizeof(req),
++    request_size = snprintf(req, sizeof(req),
+              "POST %s HTTP/1.1\r\n"
+              "Host: %s:%d\r\n"
+              "Content-Type: application/json\r\n"
+              "Content-Length: %d\r\n"
+              "Connection: close\r\n\r\n%s",
+              path, g.host, g.port, (int)strlen(json), json);
+-    if (send(fd, req, (int)strlen(req), 0) < 0) {
+-        close(fd);
++    if (request_size < 0 || (size_t)request_size >= sizeof(req)) {
++        rnet_os_socket_destroy(&fd);
+         return -3;
+     }
++    for (sent = 0; sent < request_size; ) {
++        int n = (int)send(fd, req + sent, request_size - sent, 0);
++        if (n <= 0) {
++            rnet_os_socket_destroy(&fd);
++            return -3;
++        }
++        sent += n;
++    }
+
+     for (;;) {
+         int n = (int)recv(fd, buf + total, (int)(sizeof(buf) - 1 - total), 0);
+@@ -346,12 +355,15 @@ static int http_post(const char *path, const char *json, char *body, size_t cap)
+         total += (size_t)n;
+         if (total >= sizeof(buf) - 1) break;
+     }
+-    close(fd);
++    rnet_os_socket_destroy(&fd);
+     buf[total] = '\0';
+-    if (total < 12) return -4;
+-    status = atoi(buf + 9); /* "HTTP/1.1 NNN ..." */
+     hdr_end = strstr(buf, "\r\n\r\n");
+-    if (hdr_end && body && cap) {
++    if (total < 12 || !hdr_end || strncmp(buf, "HTTP/1.", 7) != 0 ||
++        buf[8] != ' ' || !isdigit((unsigned char)buf[9]) ||
++        !isdigit((unsigned char)buf[10]) || !isdigit((unsigned char)buf[11]) ||
++        !isspace((unsigned char)buf[12])) return -4;
++    status = atoi(buf + 9);
++    if (body && cap) {
+         snprintf(body, cap, "%s", hdr_end + 4);
+     }
+     return status;
+@@ -427,6 +439,7 @@ static void job_login(void) {
+     int st, tries;
+
+     st = http_post("/auth/discord/start", "{}", body, sizeof(body));
++    if (retry_requested()) return;
+     if (st == 503) {
+         g.unavailable = 1;
+         set_err("This lobby server does not offer Discord sign-in.");
+@@ -435,7 +448,19 @@ static void job_login(void) {
+     }
+     if (st != 200 || !json_str(body, "url", url, sizeof(url)) ||
+         !json_str(body, "code", g.pair_code, sizeof(g.pair_code))) {
+-        set_err("Could not reach the lobby server to start the sign-in.");
++        /* Do not log the response body, pairing code, or browser URL. */
++        if (st == -1)
++            set_err("Could not resolve the lobby server name. Check the address and your connection.");
++        else if (st == -2)
++            set_err("Could not connect to the lobby server. Check your connection and try again.");
++        else if (st == 429)
++            set_err("Too many sign-in attempts. Wait a moment and try again.");
++        else if (st > 0 && st != 200)
++            snprintf(g.error, sizeof(g.error), "The lobby server returned HTTP %d. Try again later.", st);
++        else if (st == 200)
++            set_err("The lobby server sent an invalid sign-in link. Please try again.");
++        else
++            set_err("Could not exchange sign-in details with the lobby server. Please try again.");
+         g.state = RNET_ACCOUNT_FAILED;
+         return;
+     }
+@@ -454,7 +479,7 @@ static void job_login(void) {
+      * manager and click Authorize. The UI offers Retry long before this, but
+      * it keeps polling underneath -- aborting after a few seconds would make
+      * signing in impossible, not more responsive. */
+-    for (tries = 0; tries < 150 && !g.cancel; ++tries) {
++    for (tries = 0; tries < 150 && !retry_requested(); ++tries) {
+         char req[256];
+         char code_esc[160];
+         json_esc(g.pair_code, code_esc, sizeof(code_esc));
+@@ -462,7 +487,11 @@ static void job_login(void) {
+         st = http_post("/auth/discord/poll", req, body, sizeof(body));
+         if (st == 200) {
+             char secret[SECRET_MAX], pid[ID_MAX];
+-            json_str(body, "session", g.session, sizeof(g.session));
++            if (!json_str(body, "session", g.session, sizeof(g.session))) {
++                set_err("The lobby server returned no valid session. Please try signing in again.");
++                g.state = RNET_ACCOUNT_FAILED;
++                return;
++            }
+             json_str(body, "handle", g.handle, sizeof(g.handle));
+             json_str(body, "discord_username", g.username, sizeof(g.username));
+             if (json_str(body, "netplay_secret", secret, sizeof(secret)) &&
+@@ -477,12 +506,12 @@ static void job_login(void) {
+             /* Sleep in slices so a Retry is noticed in well under a second
+              * rather than after the poll interval. */
+             int slice;
+-            for (slice = 0; slice < 8 && !g.cancel; ++slice) auth_sleep_ms(250);
++            for (slice = 0; slice < 8 && !retry_requested(); ++slice) auth_sleep_ms(250);
+             continue;
+         }
+         /* Anything else is final. Say what it was: a login that dies with a
+          * generic message is the hardest kind to report. */
+-        fprintf(stderr, "rnet_account: poll ended with HTTP %d %s\n", st, body);
++        fprintf(stderr, "rnet_account: poll ended with status %d\n", st);
+         if (st == 403 && strstr(body, "expired")) {
+             set_err("That sign-in expired before it finished. "
+                     "Press Retry to start a new one.");
+@@ -495,7 +524,7 @@ static void job_login(void) {
+         g.state = RNET_ACCOUNT_FAILED;
+         return;
+     }
+-    if (g.cancel) return; /* superseded by a Retry; that job owns the state */
++    if (retry_requested()) return;
+     set_err("Discord did not answer in time. Press Retry.");
+     g.state = RNET_ACCOUNT_FAILED;
+ }
+@@ -529,9 +558,9 @@ static void job_session(void) {
+     for (attempt = 0; attempt < SESSION_ATTEMPTS; attempt++) {
+         if (attempt > 0) {
+             /* A Retry or a sign-out landing mid-backoff owns the state now. */
+-            if (g.cancel) return;
++            if (retry_requested()) return;
+             auth_sleep_ms(kSessionBackoffMs[attempt - 1]);
+-            if (g.cancel) return;
++            if (retry_requested()) return;
+         }
+         verdict = prove_and_get_session();
+         if (verdict != SESSION_UNREACHABLE) break;
+@@ -625,14 +654,27 @@ static unsigned __stdcall auth_worker(void *arg) {
+ static void *auth_worker(void *arg) {
+ #endif
+     int job = (int)(intptr_t)arg;
+-    switch (job) {
+-    case JOB_LOGIN:      job_login();      break;
+-    case JOB_SESSION:    job_session();    break;
+-    case JOB_SET_HANDLE: job_set_handle(); break;
+-    case JOB_SIGN_OUT:   job_sign_out();   break;
+-    default: break;
+-    }
+-    g.busy = 0;
++    for (;;) {
++        int running = WORKER_RUNNING;
++        switch (job) {
++        case JOB_LOGIN:      job_login();      break;
++        case JOB_SESSION:    job_session();    break;
++        case JOB_SET_HANDLE: job_set_handle(); break;
++        case JOB_SIGN_OUT:   job_sign_out();   break;
++        default: break;
++        }
++        /* Release ownership or consume a queued Retry. A request that
++         * completed successfully while the player clicked wins. */
++        if (atomic_compare_exchange_strong(&g.busy, &running, WORKER_IDLE)) break;
++        if (g.state == RNET_ACCOUNT_SIGNED_IN || g.unavailable) {
++            g.busy = WORKER_IDLE;
++            break;
++        }
++        g.state = RNET_ACCOUNT_WAITING;
++        g.error[0] = '\0';
++        job = JOB_LOGIN;
++        g.busy = WORKER_RUNNING;
++    }
+ #if defined(_WIN32)
+     return 0;
+ #else
+@@ -642,23 +684,31 @@ static void *auth_worker(void *arg) {
+
+ static int start_job(int job) {
+     if (g.busy) return -1;
+-    g.busy = 1;
+-    g.job = job;
++    g.busy = WORKER_RUNNING;
++    /* Auth can be the first networking feature used in this process.
++     * Initialize Winsock without creating a LAN listener or a lobby socket. */
++    rnet_os_startup();
+ #if defined(_WIN32)
+     {
+         uintptr_t th = _beginthreadex(NULL, 0, auth_worker, (void *)(intptr_t)job, 0, NULL);
+-        if (!th) { g.busy = 0; return -1; }
+-        g.thread = (HANDLE)th;
++        if (!th) goto failed;
++        CloseHandle((HANDLE)th);
+     }
+ #else
+-    if (pthread_create(&g.thread, NULL, auth_worker, (void *)(intptr_t)job) != 0) {
+-        g.busy = 0;
+-        return -1;
++    {
++        pthread_t thread;
++        if (pthread_create(&thread, NULL, auth_worker, (void *)(intptr_t)job) != 0)
++            goto failed;
++        pthread_detach(thread);
+     }
+-    pthread_detach(g.thread);
+ #endif
+-    g.thread_valid = 1;
+     return 0;
++
++failed:
++    g.busy = WORKER_IDLE;
++    set_err("Could not start the account worker. Please try again.");
++    if (job == JOB_LOGIN || job == JOB_SESSION) g.state = RNET_ACCOUNT_FAILED;
++    return -1;
+ }
+
+ /* ---- public surface ----------------------------------------------------- */
+@@ -692,7 +742,7 @@ void rnet_account_init(const char *ws_url) {
+ }
+
+ void rnet_account_pump(void) {
+-    if (!g.initialized || g.busy) return;
++    if (!g.initialized || g.busy || !g.host[0] || g.port < 1 || g.port > 65535) return;
+     /* A stored key is redeemed once, lazily, on the first pump: the launcher
+      * should come up signed in without the player doing anything. */
+     if (!g.tried_stored_key && g.secret[0] && g.player_id[0]) {
+@@ -710,18 +760,24 @@ int rnet_account_available(void) {
+
+
+ int rnet_account_login_begin(void) {
+-    /* Retry has to work while a login is still polling, so ask the old worker
+-     * to stand down and wait briefly for it. It checks the flag every 250ms. */
+-    if (g.busy) {
+-        int spins = 0;
+-        g.cancel = 1;
+-        while (g.busy && spins++ < 40) auth_sleep_ms(50);
+-        if (g.busy) {
+-            set_err("Still finishing the last sign-in attempt. Try again in a moment.");
++    if (!g.initialized || !g.host[0] || g.port < 1 || g.port > 65535) {
++        set_err("Check the lobby server address and port before signing in.");
++        g.state = RNET_ACCOUNT_FAILED;
++        return -1;
++    }
++    /* Retrying a slow DNS lookup or a poll must never block the UI. The
++     * existing worker owns all request data until it handles the retry. */
++    if (g.busy != WORKER_IDLE) {
++        int running = WORKER_RUNNING;
++        if (g.state != RNET_ACCOUNT_WAITING && g.state != RNET_ACCOUNT_FAILED)
+             return -1;
+-        }
++        if (atomic_compare_exchange_strong(&g.busy, &running, WORKER_RETRY) ||
++            running == WORKER_RETRY) return 0;
++        if (g.state == RNET_ACCOUNT_SIGNED_IN) return 0;
+     }
+-    g.cancel = 0;
++    /* A successful manual login already supplies a session. Do not have the
++     * first subsequent lobby pump redeem the just-created key over it. */
++    g.tried_stored_key = 1;
+     g.error[0] = '\0';
+     g.state = RNET_ACCOUNT_WAITING;
+     return start_job(JOB_LOGIN);

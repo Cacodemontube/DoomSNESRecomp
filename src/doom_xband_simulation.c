@@ -19,6 +19,7 @@ struct DoomXbandSimulation {
     DoomXbandCommand command[2];
     DoomXbandPlayerContext fresh;
     DoomXbandLevel level;
+    DoomXbandPickups pickups;
     uint64_t fields;
     unsigned fault,done,players,world,sector_phase;
     uint8_t sound_owner[8];
@@ -89,18 +90,35 @@ static int ShareKeys(DoomXbandSimulation *s) {
     s->state.players[0].hud[8]=s->state.players[1].hud[8]=keys;
     Byte(s->fx,0x1d8,keys);return 1;
 }
+/* _RLMoveXY7 reaches $ac02 only after passing the alive/solid checks.
+ * Skip a claimed weapon BEFORE giving ammo, switching weapons or beeping.
+ * $ac5e is the successful pickup path, after the native item code and sound.
+ * A rejected pickup (e.g. full ammo) never gets a cooldown or a claim. */
+static void Pickup(SuperFx *f,uint32_t pc,void *context) {
+    DoomXbandSimulation *s=context;
+    if(!s->tick.open || s->tick.actor!=s->state.active){Fail(s,pc);return;}
+    unsigned actor=s->tick.actor;
+    if(pc==0xac02) {
+        if(DoomXbandPickupClaimed(&s->pickups,superfx_reg(f,2),actor))superfx_hook_redirect(f,0xab08);
+        return;
+    }
+    unsigned object=Word(f,0x12a); /* MVLine, saved before calling the item code */
+    unsigned head=Word(f,Word(f,0x128)+16); /* MVMLPtr -> rlmlSectorData */
+    if(DoomXbandPickupTaken(f,&s->pickups,s->state.pickup_rules,object,actor,head))
+        superfx_hook_redirect(f,0xab08);
+}
 static void Player(SuperFx *f,uint32_t pc,void *context) {
     DoomXbandSimulation *s=context;
     if(s->players++==0) {
         if(!ShareKeys(s)){Fail(s,pc);return;}
         if(!DoomXbandEngineScoreDeaths(f,&s->state)){Fail(s,pc);return;}
         for(unsigned actor=0;actor<2;actor++)if(s->state.scored_dead&(1u<<actor)) {
-            if(s->state.mode==DOOM_XBAND_COOPERATIVE) {
-                if(!(s->level.player_mask&(1u<<actor)) ||
-                   !DoomXbandLevelRespawn(f,&s->state,actor,&s->level.players[actor],&s->fresh))s->input[actor]=(DoomXbandTickInput){0};
-                continue;
-            }
-            if(!DoomXbandLevelRespawnDeathmatch(f,&s->state,actor,&s->level,&s->fresh))s->input[actor]=(DoomXbandTickInput){0};
+            int respawned=s->state.mode==DOOM_XBAND_COOPERATIVE ?
+                (s->level.player_mask&(1u<<actor)) &&
+                 DoomXbandLevelRespawn(f,&s->state,actor,&s->level.players[actor],&s->fresh) :
+                DoomXbandLevelRespawnDeathmatch(f,&s->state,actor,&s->level,&s->fresh);
+            if(!respawned)s->input[actor]=(DoomXbandTickInput){0};
+            else if(s->state.pickup_rules&DOOM_XBAND_WEAPONS_STAY)DoomXbandPickupsNewLife(&s->pickups,actor);
         }
         if(!DoomXbandTickBegin(f,&s->state,&s->tick,s->input))Fail(s,pc);
     } else if(s->players!=2 || !s->tick.open || s->tick.actor!=1)Fail(s,pc);
@@ -247,6 +265,8 @@ DoomXbandSimulation *DoomXbandSimulationCreate(const SuperFx *source,const DoomX
        !superfx_set_pc_hook(s->fx,0xd786,SoundOrigin,s) ||
        !superfx_set_pc_hook(s->fx,0xd779,SoundStored,s) ||
        !superfx_set_pc_hook(s->fx,0xd783,SoundStored,s))goto fail;
+    if((state->pickup_rules&DOOM_XBAND_WEAPONS_STAY) && !superfx_set_pc_hook(s->fx,0xac02,Pickup,s))goto fail;
+    if(state->pickup_rules && !superfx_set_pc_hook(s->fx,0xac5e,Pickup,s))goto fail;
     return s;
 fail:
     DoomXbandSimulationDestroy(s);return NULL;
@@ -265,6 +285,11 @@ int DoomXbandSimulationCommands(DoomXbandSimulation *s,const DoomXbandCommand in
        s->state.ticks==UINT64_MAX || s->fields>UINT64_MAX-fields)return 0;
     if(!DoomXbandCommandValid(&input[0]) || !DoomXbandCommandValid(&input[1]) || DoomXbandEngineRoundEnded(&s->state))return 0;
     SuperFx *f=s->fx;superfx_reset(f);s->done=s->players=s->world=s->sector_phase=0;
+    /* Both actors see returns on the same field. New pickups made during
+     * this update will receive their full 30 seconds starting next tick. */
+    if((s->state.pickup_rules&DOOM_XBAND_RESPAWN_ITEMS) && !DoomXbandPickupsAdvance(f,&s->pickups,fields)) {
+        s->fault=1;return 0;
+    }
     memset(s->sound_owner,0,sizeof(s->sound_owner));s->sound_source=0;
     memcpy(s->command,input,sizeof(s->command));
     for(unsigned i=0;i<2;i++)s->input[i]=input[i].native;
@@ -307,6 +332,7 @@ int DoomXbandSimulationStep(DoomXbandSimulation *s,const DoomXbandTickInput inpu
 }
 const SuperFx *DoomXbandSimulationCore(const DoomXbandSimulation *s) {return s?s->fx:NULL;}
 const DoomXbandEngineState *DoomXbandSimulationState(const DoomXbandSimulation *s) {return s?&s->state:NULL;}
+const DoomXbandPickups *DoomXbandSimulationPickups(const DoomXbandSimulation *s) {return s?&s->pickups:NULL;}
 uint64_t DoomXbandSimulationFields(const DoomXbandSimulation *s) {return s?s->fields:0;}
 static void ViewReady(SuperFx *f,uint32_t pc,void *context) {*(unsigned *)context=1;Stop(f,pc);}
 static int PlayerSoundVariant(unsigned effect,unsigned distance) {
@@ -413,22 +439,30 @@ int DoomXbandSimulationSave(const DoomXbandSimulation *s,uint8_t *out,size_t cap
        superfx_is_running(s->fx) || s->state.active || s->state.local_view)return 0;
     uint8_t state[DOOM_XBAND_ENGINE_WIRE_SIZE],seed[DOOM_XBAND_ENGINE_WIRE_SIZE];
     if(!DoomXbandEngineSave(&s->state,state,sizeof(state)) || !DoomXbandEngineSave(&s->seed,seed,sizeof(seed)))return 0;
-    memset(out,0,32);memcpy(out,"DXSW",4);out[4]=2;
+    memset(out,0,32);memcpy(out,"DXSW",4);out[4]=3;
     Write32(out+8,s->rom_crc);Write32(out+12,DOOM_XBAND_SIMULATION_WIRE_SIZE);
     for(unsigned i=0;i<8;i++)out[16+i]=(uint8_t)(s->fields>>(8*i));
     memcpy(out+24,s->sound_owner,sizeof(s->sound_owner));
     memcpy(out+32,state,sizeof(state));memcpy(out+272,seed,sizeof(seed));
     memcpy(out+512,s->fx->ram,65536);
-    Write32(out+66048,crc32_compute(out,66048));return 1;
+    for(unsigned i=0;i<DOOM_XBAND_PICKUP_SLOTS;i++) {
+        const DoomXbandPickupSlot *slot=&s->pickups.slots[i];
+        uint8_t *p=out+DOOM_XBAND_SIMULATION_PICKUPS+4*i;
+        p[0]=(uint8_t)slot->remaining;p[1]=(uint8_t)(slot->remaining>>8);
+        p[2]=slot->sector;p[3]=slot->claims;
+    }
+    Write32(out+DOOM_XBAND_SIMULATION_CRC,crc32_compute(out,DOOM_XBAND_SIMULATION_CRC));return 1;
 }
 DoomXbandSimulation *DoomXbandSimulationRestore(const SuperFx *source,const uint8_t *in,size_t size) {
     if(!Supported(source) || !in || size!=DOOM_XBAND_SIMULATION_WIRE_SIZE || memcmp(in,"DXSW",4) ||
-       in[4]!=2 || in[5] || in[6] || in[7] || Read32(in+12)!=size ||
-       Read32(in+66048)!=crc32_compute(in,66048) || Read32(in+8)!=crc32_compute(source->rom,source->rom_size))return NULL;
+       in[4]!=3 || in[5] || in[6] || in[7] || Read32(in+12)!=size ||
+       Read32(in+DOOM_XBAND_SIMULATION_CRC)!=crc32_compute(in,DOOM_XBAND_SIMULATION_CRC) ||
+        Read32(in+8)!=crc32_compute(source->rom,source->rom_size))return NULL;
     for(unsigned i=24;i<32;i++)if(in[i]>2)return NULL;
     DoomXbandEngineState state,seed;
     if(!DoomXbandEngineLoad(&state,in+32,240) || !DoomXbandEngineLoad(&seed,in+272,240) ||
        state.active || state.local_view || seed.active || seed.local_view || state.mode!=seed.mode ||
+        state.frag_limit!=seed.frag_limit || state.pickup_rules!=seed.pickup_rules ||
        state.players[0].object!=seed.players[0].object || state.players[1].object!=seed.players[1].object)return NULL;
     uint64_t fields=0;for(unsigned i=0;i<8;i++)fields|=(uint64_t)in[16+i]<<(8*i);
     if(state.ticks<seed.ticks)return NULL;
@@ -442,7 +476,12 @@ DoomXbandSimulation *DoomXbandSimulationRestore(const SuperFx *source,const uint
     superfx_destroy(temporary);free(ram);if(!s)return NULL;
     /* RAM and context must describe the same completed selected actor, rather
      * than silently repairing a mismatched packet during Create's capture. */
-    if(memcmp(s->state.players,state.players,sizeof(state.players))) {
+    for(unsigned i=0;i<DOOM_XBAND_PICKUP_SLOTS;i++) {
+        const uint8_t *p=in+DOOM_XBAND_SIMULATION_PICKUPS+4*i;
+        s->pickups.slots[i]=(DoomXbandPickupSlot){(uint16_t)(p[0]|(unsigned)p[1]<<8),p[2],p[3]};
+    }
+    if(memcmp(s->state.players,state.players,sizeof(state.players)) ||
+       !DoomXbandPickupsValid(s->fx,&s->pickups,state.pickup_rules)) {
         DoomXbandSimulationDestroy(s);return NULL;
     }
     s->seed=seed;s->fresh=seed.players[0];

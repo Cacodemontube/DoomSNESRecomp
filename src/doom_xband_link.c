@@ -5,9 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 enum { Chunk=1024,Chunks=(DOOM_XBAND_SIMULATION_WIRE_SIZE+Chunk-1)/Chunk,AckBytes=(Chunks+7)/8 };
-/* Walking momentum changes authoritative physics. Refuse older peers
- * before transferring a world that would diverge on the first walk. */
-enum { SimulationRevision=0xd2,CooperativeRevision=0xd1 };
+/* V1.1 adds per-item timers and weapon claims to the synchronized world.
+ * Refuse older peers before exchanging differently sized snapshots. */
+enum { SimulationRevision=0xd4,CooperativeRevision=0xd3 };
 enum { Hello=1,Seed=2,SeedAck=3,Ready=4,Start=5,Input=6,Ping=7,Bye=8,Reject=9,Finish=10,
     RematchReady=11,RematchStart=12,RematchAck=13,LevelReady=14,RoundVote=15 };
 struct DoomXbandLink {

@@ -30,7 +30,7 @@ static struct {
     unsigned cues[32],cue_head,cue_count,roulette_seen,roulette_choice,selected_cue,fade_cue;
     CpuState native_saved;
     unsigned offline,bot_choice,online;
-    unsigned difficulty,frag_limit;
+    unsigned difficulty,frag_limit,pickup_rules;
     unsigned direct,direct_level,round_vote,round_release;
     DoomXbandVote local_vote,bot_vote;
 } p;
@@ -44,7 +44,18 @@ static int MatchSettings(DoomXbandSettings *settings) {
     settings->cooperative=rule->cooperative;
     settings->coop_difficulty=rule->coop_difficulty;
     settings->frag_limit=rule->frag_limit;
+    settings->pickup_rules=rule->pickup_rules;
     return 1;
+}
+static int SetBallotRules(DoomXbandBallot *ballot,unsigned limit) {
+    return DoomXbandBallotSetDifficulty(ballot,p.difficulty) &&
+        DoomXbandBallotSetFragLimit(ballot,limit) &&
+        DoomXbandBallotSetPickupRules(ballot,p.pickup_rules);
+}
+unsigned DoomXbandPregamePickupRules(void) {
+    if(p.active)return p.ballot?DoomXbandBallotPickupRules(p.ballot):p.pickup_rules;
+    DoomXbandSettings settings={0};
+    return MatchSettings(&settings)?settings.pickup_rules:0;
 }
 unsigned DoomXbandPregameDifficulty(void){
     if(p.active)return p.difficulty;
@@ -135,7 +146,10 @@ static void NativeHook(CpuState *cpu,uint32_t pc) {
         NativeCall(cpu,NativeCommand,cue&255, cue>>8);return;
     }
     if(p.complete && p.native_ready && (!p.round_vote || p.round_release)) {
-        if(p.ballot)p.difficulty=DoomXbandBallotDifficulty(p.ballot);
+        if(p.ballot) {
+            p.difficulty=DoomXbandBallotDifficulty(p.ballot);
+            p.pickup_rules=DoomXbandBallotPickupRules(p.ballot);
+        }
         /* RestoreVars ran before the ballot and may have used the guest's
          * own preference. Set the agreed native value before any level
          * allocation, not only when the shared world seed arrives later. */
@@ -177,6 +191,13 @@ static int Set(const char *name,const char *value) {
     return !setenv(name,value,1);
 #endif
 }
+void DoomXbandPregameNotifyReturn(void) {
+    if(p.active && !p.offline && !p.playing)
+        DoomXbandBallotReturn(p.transport_ballot?p.transport_ballot:p.ballot);
+}
+int DoomXbandPregamePeerReturned(void) {
+    return DoomXbandBallotPeerReturned(p.transport_ballot?p.transport_ballot:p.ballot);
+}
 void DoomXbandPregameShutdown(void) {
     DoomXbandBallotDestroy(p.ballot);DoomXbandBallotDestroy(p.transport_ballot);DoomXbandUdpClose(p.udp);memset(&p,0,sizeof(p));
 }
@@ -190,6 +211,7 @@ const char *DoomXbandPregameStartup(void) {
     DoomXbandSettings settings={0};
     if(!MatchSettings(&settings))p.failed=1;
     p.difficulty=(unsigned)settings.coop_difficulty;p.frag_limit=(unsigned)settings.frag_limit;
+    p.pickup_rules=settings.pickup_rules;
     p.direct=direct;p.direct_level=direct_level;p.complete=direct;
     const char *offline=getenv("DOOM_XBAND_OFFLINE_BOT");p.offline=offline && !strcmp(offline,"1");
     p.online=!p.offline && DoomXbandOnlineActive();if(p.online)p.role=DoomXbandOnlineRole();
@@ -224,7 +246,7 @@ const char *DoomXbandPregameStartup(void) {
             if(p.udp)io=DoomXbandUdpIO(p.udp);
         }
         if(io.receive){p.ballot=DoomXbandBallotCreate(p.role,id,key,&io,DoomXbandUdpNow());
-            if(p.ballot && !p.role && (!DoomXbandBallotSetDifficulty(p.ballot,p.difficulty) || !DoomXbandBallotSetFragLimit(p.ballot,p.frag_limit)))p.failed=1;}
+            if(p.ballot && !p.role && !SetBallotRules(p.ballot,p.frag_limit))p.failed=1;}
     }
     memset(key,0,sizeof(key));p.failed|=(p.offline || p.online)?!supported:!p.ballot;
     FILE *log=fopen("xband-vote.log","a");if(log){fprintf(log,"ingame-start role=%u failed=%u direct=%u level=%u\n",p.role,p.failed,p.direct,p.direct_level);fclose(log);}
@@ -241,13 +263,16 @@ void DoomXbandPregameBeforeFrame(void) {
             uint64_t id;uint8_t key[32];
             if(!DoomXbandOnlineCredentials(&id,key))return;
             DoomXbandLinkIO io=DoomXbandOnlineIO();p.ballot=DoomXbandBallotCreate(p.role,id,key,&io,DoomXbandUdpNow());
-            if(p.ballot && !p.role && (!DoomXbandBallotSetDifficulty(p.ballot,p.difficulty) || !DoomXbandBallotSetFragLimit(p.ballot,p.frag_limit)))p.failed=1;
+            if(p.ballot && !p.role && !SetBallotRules(p.ballot,p.frag_limit))p.failed=1;
             memset(key,0,sizeof(key));if(!p.ballot){p.failed=1;return;}
         }
     }
     /* Exchange the ballot only once this machine can present it with music.
      * This also prevents a slow native upload from consuming the vote timer. */
-    if(!p.native_ready)return;
+    if(!p.native_ready) {
+        if(!p.offline && !p.round_vote)DoomXbandBallotPollReturn(p.ballot);
+        return;
+    }
     uint64_t now=DoomXbandUdpNow();
     if(p.offline)OfflinePump(now);else {DoomXbandBallotPump(p.ballot,now);p.failed=DoomXbandBallotFailed(p.ballot);}
     if(p.failed)return;
@@ -337,6 +362,7 @@ int DoomXbandPregameDraw(uint8_t *dst,size_t pitch,unsigned width,unsigned heigh
     return DoomXbandMenuDraw(&p.art,&view,dst,pitch,width,height);
 }
 int DoomXbandPregameActive(void){return p.active!=0;}
+int DoomXbandPregameVisible(void){return (p.active && !p.playing) || DoomXbandRuntimeCampaignComplete();}
 int DoomXbandPregameTransfer(DoomXbandLinkIO *out) {
     if(!out || !p.active || p.failed || !p.complete || p.offline)return 0;
     *out=DoomXbandBallotTransfer(p.ballot);return out->receive!=NULL;
@@ -354,7 +380,7 @@ int DoomXbandPregameRoundVote(DoomXbandLink *link,unsigned local_view,unsigned f
         if(!DoomXbandLinkRoundBallot(link,&io,&id,key))return 0;
         next=DoomXbandBallotCreate(local_view,id,key,&io,DoomXbandUdpNow());memset(key,0,sizeof(key));
         if(!next)return 0;
-        if(!local_view && (!DoomXbandBallotSetDifficulty(next,p.difficulty) || !DoomXbandBallotSetFragLimit(next,frag_limit))) {
+        if(!local_view && !SetBallotRules(next,frag_limit)) {
             DoomXbandBallotDestroy(next);return 0;
         }
     }

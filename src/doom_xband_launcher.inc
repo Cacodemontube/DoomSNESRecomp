@@ -291,11 +291,12 @@ static void DoomXbandSetup(LauncherModel *m,const LauncherTheme &th) {
         next.frag_limit=xband_limits[rule];
         ImGui::TextWrapped("A level exit or the frag limit ends the round and starts another map vote.");
     }
+    changed|=DoomXbandPickupControls(next.pickup_rules,true);
     if(changed) {
         if(DoomXbandSettingsWrite(DOOM_XBAND_SETTINGS_FILE,&next))options=next;
         else std::snprintf(status,sizeof(status),"Could not save multiplayer preferences.");
     }
-    ImGui::TextWrapped("The host chooses shared Mods in the lobby. Bots and quick two-window games use your main Mods for match rules. Your settings above stay personal.");
+    ImGui::TextWrapped("These defaults apply to rooms you host, bots and quick two-window games. In a lobby, the host sets the match rules and shared Mods for both players.");
     ImGui::Separator();
     if(ImGui::BeginTabBar("xband-modes")) {
         if(DoomXbandModeTab("Online")) {

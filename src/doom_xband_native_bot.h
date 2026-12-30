@@ -24,4 +24,4 @@ void DoomXbandNativeBotReset(DoomXbandNativeBot *,uint32_t seed);
 /* Offline input generation only. Reads the completed native world and uses
  * native portal sight; never moves objects or changes authoritative RAM. */
 int DoomXbandNativeBotThink(DoomXbandNativeBot *,const struct SuperFx *,
-    const DoomXbandEngineState *,const DoomXbandLevel *,unsigned actor,DoomXbandCommand *);
+    const DoomXbandEngineState *,const DoomXbandLevel *,const DoomXbandPickups *,unsigned actor,DoomXbandCommand *);

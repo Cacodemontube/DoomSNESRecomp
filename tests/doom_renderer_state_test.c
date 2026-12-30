@@ -39,13 +39,13 @@ static void CheckSkySpriteOcclusion(void) {
         scene->plane_scale=0;scene->horizon_offset=look;
         if(cached) { scene->count=2;scene->segments[0].near_sector=0;scene->segments[1].near_sector=1;DoomResolutionPreparePlanes(scene,scale); }
         for(unsigned i=0;i<288;i++)depths[i]=INFINITY;
-        DoomResolutionPlane(scene,rom,0,true,0,0,0,0,60*scale,scale,
+        DoomResolutionPlane(scene,rom,0,true,0,0,0,0,0,60*scale,scale,
             (uint8_t*)pictures[0],4,palettes,visible,depths);
         unsigned y=(40+look)*scale;
         CHECK(isfinite(depths[y]) && depths[y]>32 && depths[y]<256);
         uint32_t sky=pictures[0][y+23*scale];
         double near_sky_depth=depths[y];
-        DoomResolutionPlane(scene,rom,1,true,0,0,0,0,60*scale,scale,
+        DoomResolutionPlane(scene,rom,1,true,0,0,0,0,0,60*scale,scale,
             (uint8_t*)pictures[0],4,palettes,visible,depths);
         CHECK(depths[y]==near_sky_depth); /* farther sky cannot erase the nearer ceiling clip */
         scene->sprite_count=1;scene->sprites[0]=(DoomResolutionSprite){
@@ -56,9 +56,50 @@ static void CheckSkySpriteOcclusion(void) {
         scene->sprites[0].depth=32;
         DoomResolutionSprites(scene,rom,0x200000,0,1,0,scale,(uint8_t*)pictures[0],4,palettes,visible,depths);
         CHECK(pictures[0][y+23*scale]==palettes[40][99]); /* near enemy stays visible */
-        DoomResolutionPlane(scene,rom,0,true,0,0,0,0,60*scale,scale,
+        DoomResolutionPlane(scene,rom,0,true,0,0,0,0,0,60*scale,scale,
             (uint8_t*)pictures[1],4,palettes,visible,NULL);
         CHECK(pictures[1][y+23*scale]==sky); /* depth never changes sky color */
+    }
+    /* Looking up can expose rows above the first native sky scanline.
+     * The address right before it would wrap into the opposite edge. */
+    for (unsigned scale=1;scale<=4;scale++) {
+        uint32_t column[224*4]={0};
+        scene->horizon_offset=42;scene->plane_scale=0;
+        rom[DoomSkyRomOffset(0,108,0,0)]=3;
+        rom[DoomSkyRomOffset(0,108,(unsigned)-1,0)]=77;
+        DoomResolutionPlane(scene,rom,0,true,0,0,0,0,0,43*scale,scale,
+            (uint8_t*)column,4,palettes,visible,NULL);
+        for(unsigned y=0;y<43*scale;y++)CHECK(column[23*scale+y]==palettes[y/scale][3]);
+    }
+    /* E1M1: a low outdoor ceiling seen through the room beyond the stairs.
+     * Its height extrapolates to a distance of ~130 on row 40, but this
+     * ray only enters that sector at 320. A marine at 192 is in front. */
+    for (unsigned u=0;u<8;u++) {
+        WriteWord(rom,0x1a1002+u*3,0);
+        rom[0x1a1004+u*3]=0x41;
+    }
+    scene->count=2;
+    scene->segments[0]=(DoomResolutionSegment){.x1=-256,.x2=256,.z1=640,.z2=640,
+        .flags=0x20,.near_sector=0,.ceiling_height=32,.floor_height=-32};
+    scene->segments[1]=(DoomResolutionSegment){.x1=-256,.x2=256,.z1=320,.z2=320,
+        .near_sector=1,.far_sector=0,.ceiling_height=128,.floor_height=-32};
+    for(unsigned cached=0;cached<2;cached++)for(unsigned scale=1;scale<=4;scale++)
+    for(int look=-24;look<=24;look+=12) {
+        uint32_t column[224*4]={0};double z[144*4];
+        scene->horizon_offset=look;scene->plane_scale=0;scene->rays_ready=false;
+        if(cached){DoomResolutionPrepareRays(scene);DoomResolutionPreparePlanes(scene,scale);}
+        DoomResolutionRasterColumn(scene,rom,0x200000,0,0,0,1,0,scale,
+            (uint8_t*)column,4,palettes,visible,z);
+        unsigned y=(40+look)*scale, at=y+23*scale;
+        CHECK(z[y]==320);
+        uint32_t sky=column[at];
+        scene->sprites[0]=(DoomResolutionSprite){.width=8,.height=128,.image=0x1000,
+            .map=0xde,.screen_left=107,.depth=384,.bottom=0};
+        DoomResolutionSprites(scene,rom,0x200000,0,1,0,scale,(uint8_t*)column,4,palettes,visible,z);
+        CHECK(column[at]==sky && z[y]==320);
+        scene->sprites[0].depth=192;
+        DoomResolutionSprites(scene,rom,0x200000,0,1,0,scale,(uint8_t*)column,4,palettes,visible,z);
+        CHECK(column[at]==palettes[40][99] && z[y]==192);
     }
     free(scene);free(rom);puts("Sky ceiling: distant sprites occluded, near sprites and sky colors preserved");
 }
@@ -651,6 +692,32 @@ int main(int argc, char **argv)
                 CHECK(output[(y + kNativeViewY) * 342 + 63 + x] ==
                     (0xff000000u | (uint8_t)(((int)y - shift) * 7 + x / 2)));
     }
+    /* A close enemy extends above AND below the native 144 rows. Newly
+     * visible rows must contain the rest of the sprite, in both orientations. */
+    uint8_t *saved_pixels_rom=s.snapshot.rom;
+    uint8_t *pitch_rom=calloc(1,0x200000);CHECK(pitch_rom);
+    s.snapshot.rom=pitch_rom;
+    for(unsigned u=0;u<8;u++) {
+        WriteWord(pitch_rom,0x1a1002+u*3,0);pitch_rom[0x1a1004+u*3]=0x41;
+    }
+    memset(pitch_rom+0x10000,7,128);pitch_rom[0x1cde07]=99;
+    s.resolution_scenes[0].sprite_count=1;
+    s.resolution_scenes[0].sprites[0]=(DoomResolutionSprite){
+        .width=8,.height=128,.image=0x1000,.map=0xde,.depth=64,.bottom=-64,.screen_left=100};
+    for(unsigned mirror=0;mirror<2;mirror++)for(int shift=-38;shift<=38;shift+=76) {
+        memset(output,0,342*224*4);s.horizon_offset=shift;DoomRendererSetMirror(mirror);
+        CHECK(DoomRendererDrawResolution((uint8_t *)output,342*4,342,1));
+        if(mirror)DoomRendererMirrorWorld((uint8_t*)output,342*4,342,1);
+        unsigned x=63+102;
+        if(mirror)x=341-x;
+        unsigned edge_y=shift<0?144+shift:shift-1;
+        CHECK(output[(edge_y+kNativeViewY)*342+x]==0xff000063);
+        unsigned native_y=shift<0?143:0;
+        CHECK(output[(native_y+shift+kNativeViewY)*342+x]==
+            (0xff000000u|(uint8_t)(native_y*7+102/2)));
+    }
+    DoomRendererSetMirror(false);s.resolution_scenes[0].sprite_count=0;
+    s.snapshot.rom=saved_pixels_rom;free(pitch_rom);
     /* A close, flat wall spans both former viewport borders. Its floor edge
      * must land on the same row using all three native visibility cameras.
      * Side geometry retains paired-column density; floor colours alternate
@@ -773,6 +840,7 @@ int main(int argc, char **argv)
     private_fx.r[1].data=5;private_fx.r[2].data=2;private_fx.colr=110;
     RecordMessagePixel(&private_fx,0xe5ad,&text_job);
     CHECK(s.message_pixels[2*DOOM_VIEW_WIDTH+77]==110);
+    CHECK(private_fx.colr==0); /* the private world PLOT must be transparent */
     private_fx.colr=0;RecordMessagePixel(&private_fx,0xe5ad,&text_job);
     CHECK(s.message_pixels[2*DOOM_VIEW_WIDTH+77]==110);
     s.palettes[2][110]=0xff123456;
@@ -783,8 +851,8 @@ int main(int argc, char **argv)
         CHECK(output[(kNativeViewY+2)*342+63+77]==0xff123456);
         CHECK(output[(kNativeViewY+3)*342+63+77]==0);
     }
-    /* Compare the complete final image against the former full raster,
-     * including fractional pitch, text holes, hidden rows and void rays. */
+    /* Compare to a full raster with a clean native world. An independent
+     * HUD message must never punch a hole in the translated world. */
     uint32_t *full_raster = malloc(342 * 224 * 4); CHECK(full_raster);
     const double pitches[] = {-42,-20.75,-0.25,0,0.25,20.75,42};
     s.widescreen = false; s.map_width = 0;
@@ -796,11 +864,16 @@ int main(int argc, char **argv)
         s.horizon_offset = pitches[p];
         for (unsigned y = 0; y < DOOM_VIEW_HEIGHT; y++) {
             s.visible_rows[y] = !hidden || y % 3;
-            for (unsigned x = 0; x < DOOM_VIEW_WIDTH; x++)
-                s.message_pixels[y * DOOM_VIEW_WIDTH + x] = text && y % 17 == 0 && x % 7 == 0 ? 110 : 0;
         }
+        memset(s.message_pixels,0,sizeof(s.message_pixels));
         for (unsigned i = 0; i < 342 * 224; i++) output[i] = full_raster[i] = 0xff123456u + i;
+        /* The native interior translates by whole rows. Its continuation
+         * at either edge has to use that exact same pixel displacement. */
+        s.horizon_offset = round(pitches[p]);
         CHECK(DoomRendererDrawResolutionReference((uint8_t *)full_raster,342 * 4,342,1));
+        s.horizon_offset = pitches[p];
+        if(text)for(unsigned y=0;y<DOOM_VIEW_HEIGHT;y+=17)
+            for(unsigned x=0;x<DOOM_VIEW_WIDTH;x+=7)s.message_pixels[y*DOOM_VIEW_WIDTH+x]=110;
         CHECK(DoomRendererDrawResolution((uint8_t *)output,342 * 4,342,1));
         CHECK(!memcmp(output,full_raster,342 * 224 * 4));
     }

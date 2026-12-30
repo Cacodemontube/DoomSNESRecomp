@@ -1,5 +1,6 @@
 #pragma once
 #include "doom_xband_engine.h"
+#include "doom_xband_level.h"
 #include "doom_xband_command.h"
 #ifdef __cplusplus
 extern "C" {
@@ -23,13 +24,18 @@ int DoomXbandSimulationStep(DoomXbandSimulation *,const DoomXbandTickInput input
 int DoomXbandSimulationCommands(DoomXbandSimulation *,const DoomXbandCommand input[2],unsigned fields);
 const struct SuperFx *DoomXbandSimulationCore(const DoomXbandSimulation *);
 const DoomXbandEngineState *DoomXbandSimulationState(const DoomXbandSimulation *);
+const DoomXbandPickups *DoomXbandSimulationPickups(const DoomXbandSimulation *);
 uint64_t DoomXbandSimulationFields(const DoomXbandSimulation *);
 /* Private native BSP-entry snapshot for one player's presentation. Cosmetic
  * poses are applied here, never to shared simulation. Borrowed until the next
  * request for this view or Destroy. Feed to the existing private replay path;
  * never schedule it on the real S-CPU or destroy it separately. */
 const struct SuperFx *DoomXbandSimulationView(DoomXbandSimulation *,unsigned view,int animated_marines);
-enum { DOOM_XBAND_SIMULATION_WIRE_SIZE=66052 };
+enum {
+    DOOM_XBAND_SIMULATION_PICKUPS=512+65536,
+    DOOM_XBAND_SIMULATION_CRC=DOOM_XBAND_SIMULATION_PICKUPS+4*DOOM_XBAND_PICKUP_SLOTS,
+    DOOM_XBAND_SIMULATION_WIRE_SIZE=DOOM_XBAND_SIMULATION_CRC+4
+};
 /* Complete portable between-step world snapshot: shared RAM, both contexts,
  * simulation time and the original respawn template. ROM fingerprint and CRC
  * reject incompatible/corrupt data. This is a world snapshot, not a native

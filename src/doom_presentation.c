@@ -1,5 +1,6 @@
 #include "doom_native_upscale.h"
 #include "doom_presentation.h"
+#include "doom_projection.h"
 #include "doom_renderer.h"
 #include "doom_rotations.h"
 #include "doom_video.h"
@@ -22,6 +23,9 @@ static DoomVideoSettings settings;
 static DoomViewport viewport = {256, 0, 4.0 / 3.0};
 static uint8_t resolution_base[DOOM_MAX_WIDTH * DOOM_HEIGHT * 4];
 static bool transparent_map;
+static bool fit_gameplay, level_picture;
+static unsigned last_level_field;
+enum { kGameplayHeight = DOOM_VIEW_HEIGHT + DOOM_STATUS_HEIGHT };
 static bool mirror_requested, multiplayer, multiplayer_mirror;
 static uint8_t music_field[DOOM_STOCK_WIDTH * DOOM_HEIGHT * 4];
 static uint8_t music_picture[DOOM_MAX_WIDTH * 4 * DOOM_HEIGHT * 4 * 4];
@@ -37,6 +41,7 @@ static unsigned presentation_field, transition_field, transition_width, transiti
 static void ReadSettings(void) {
     char value[32];
     DoomVideoDefaults(&settings);
+    fit_gameplay = snes_mod_runtime_feature_enabled_c("doom.gameplayfit", "fit-gameplay") != 0;
     mirror_requested=snes_mod_runtime_feature_enabled_c("doom.mirror","mirror-mode")!=0;
     transparent_map=snes_mod_runtime_feature_enabled_c("doom.presentation","transparent-automap")!=0;
     settings.widescreen = snes_mod_runtime_feature_enabled_c(
@@ -63,12 +68,14 @@ SNES_MOD_CONSTRUCTOR(RegisterDoomPresentation) {
     snes_mod_register_presentation_plugin("doom.presentation.resolution", ReadSettings);
     snes_mod_register_presentation_plugin("doom.presentation.automap", ReadSettings);
     snes_mod_register_presentation_plugin("doom.mirror.world", ReadSettings);
+    snes_mod_register_presentation_plugin("doom.gameplayfit.viewport", ReadSettings);
     snes_mod_register_reset_callback(ReadSettings);
 }
 
 void DoomPresentationReset(void) {
     music_field_valid=music_picture_valid=false;
     transition_valid=false;presentation_field=0;
+    level_picture=false;last_level_field=0;
     DoomRendererReset();
 }
 
@@ -121,6 +128,18 @@ void DoomPresentationBegin(unsigned number) {
 
 void DoomPresentationEnd(const uint8_t *field, unsigned number) {
     presentation_field=number;
+    /* Use the game's engine flag and both menu IRQs, even when no enhanced
+     * renderer is running. RLMain clears the running bit before draining the
+     * last GSU job and fading out over 16 fields. Keep that fade at one size. */
+    const uint8_t *ram = g_snes ? g_snes->ram : NULL;
+    bool running = ram && (ram[0x2c] & 0x40);
+    bool paused = ram && ram[0x2d] == 8 && !ram[0x2e] && ram[0x2f] == 8 && !ram[0x30];
+    if (running || paused || DoomNativeMenuActive() || (level_picture && DoomMusicBusy())) {
+        last_level_field = number;
+        level_picture = true;
+    } else if (!ram || number - last_level_field > 24) {
+        level_picture = false;
+    }
     if(field && !DoomMusicBusy()) {
         memcpy(music_field,field,sizeof(music_field));
         music_field_valid=true;
@@ -189,7 +208,6 @@ int DoomPresentationDraw(uint8_t *dst, size_t pitch, const uint8_t *field,
     bool world = (settings.widescreen || settings.fps_enabled || settings.resolution_enabled || DoomRotationsEnabled() || tilted || mirror || DoomRendererAutomapOverlay()) &&
         DoomRendererDraw(g_ppu, dst, pitch, (unsigned)width, (unsigned)height, weight);
     if (scale == 1) {
-        if (world && tilted && !settings.widescreen) DoomRendererDrawResolution(dst, pitch, width, 1);
         if (world && mirror) DoomRendererMirrorWorld(dst, pitch, width, 1);
         if (!world || DoomInputLookEnabled() || mirror) DoomRendererDrawWeapon(g_ppu, dst, pitch, width, height, weight, world);
     } else {
@@ -232,10 +250,42 @@ int DoomPresentationDraw(uint8_t *dst, size_t pitch, const uint8_t *field,
 #endif
     return 1;
 }
+/* The game draws 216x144 plus the 32-row status bar inside the 256x224
+ * field. Widescreen expands the world symmetrically inside the same border. */
+SnesDisplayViewport DoomPresentationFrameRegion(int width, int height) {
+    int scale = height / DOOM_HEIGHT;
+    if (!fit_gameplay || !level_picture || scale < 1 || scale > 4 ||
+        height != DOOM_HEIGHT * scale || width != viewport.width * scale)
+        return (SnesDisplayViewport){0};
+    return (SnesDisplayViewport){DOOM_VIEW_X * scale, DOOM_VIEW_Y * scale,
+            width - 2 * DOOM_VIEW_X * scale, kGameplayHeight * scale};
+}
+
+static SnesDisplayViewport FitGameplay(DoomViewport view, int w, int h) {
+    /* Keep the same pixel shape as the complete field, including the small
+     * rounding correction needed for even-width widescreen projections. */
+    double pixel_aspect = view.aspect * DOOM_HEIGHT / view.width;
+    if (!settings.widescreen) {
+        int num, den;
+        SnesDisplayAspect_GetPixelAspect(SnesDisplayAspect_Clamp(g_config.display_aspect), &num, &den);
+        pixel_aspect = (double)num / den;
+    }
+    return SnesDisplayAspect_FitViewport(
+        pixel_aspect * (view.width - 2 * DOOM_VIEW_X) / kGameplayHeight, w, h);
+}
+
 int DoomPresentationMapPointer(double x,double y,int window_w,int window_h,
                               double *native_x,double *native_y) {
     if(!native_x || !native_y || !isfinite(x) || !isfinite(y))return 0;
     DoomViewport view=DoomCalculateViewport(&settings,window_w,window_h);
+    if (fit_gameplay && level_picture) {
+        SnesDisplayViewport rect = FitGameplay(view, window_w, window_h);
+        if (x < rect.x || y < rect.y || x >= rect.x + rect.width || y >= rect.y + rect.height)
+            return 0;
+        *native_x = DOOM_VIEW_X + (x - rect.x) * (view.width - 2 * DOOM_VIEW_X) / rect.width - view.extra;
+        *native_y = DOOM_VIEW_Y + (y - rect.y) * kGameplayHeight / rect.height;
+        return 1;
+    }
     DoomRect rect=DoomDestination(view,window_w,window_h);
     if(rect.w<=0 || rect.h<=0 || x<rect.x || y<rect.y ||
        x>=rect.x+rect.w || y>=rect.y+rect.h)return 0;
@@ -269,6 +319,14 @@ int DoomPresentationWindowWidth(int width) {
 
 void DoomPresentationViewport(int width, int height, int drawable_w, int drawable_h,
                              SnesDisplayViewport *out) {
+    /* Only the cropped upload uses this shape. Modal host overlays have
+     * their own full-size textures, even while a level is paused. */
+    int scale = height / kGameplayHeight;
+    if (fit_gameplay && level_picture && scale >= 1 && scale <= 4 &&
+        height == kGameplayHeight * scale && width == (viewport.width - 2 * DOOM_VIEW_X) * scale) {
+        *out = FitGameplay(viewport, drawable_w, drawable_h);
+        return;
+    }
     if (!settings.widescreen) {
         SnesDisplayAspect_ComputeViewport(width, height, drawable_w, drawable_h,
             SnesDisplayAspect_Clamp(g_config.display_aspect),

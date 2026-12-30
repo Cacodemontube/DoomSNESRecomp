@@ -21,12 +21,11 @@ My only goal with this project is to celebrate everything he did with as much re
 of Doom since the release of the original source code back in 2020. So I decided to take matters into my own hands.
 I know AI assistance in coding is a divisive thing, but I will try my best to give it the utmost quality control that I can provide.
 
-## Release v1.0
+## DoomSNESRecomp v1.1
 
-Download [DoomSNESRecomp v1.0](https://github.com/Cacodemontube/DoomSNESRecomp/releases/tag/v1.0).
-
-Download the Windows **x64** or **x86**, Linux **x64**, Steam Deck **x64**, or macOS **Intel / Apple
-Silicon** ZIP from GitHub Releases and extract the whole archive. On Windows,
+Download the ZIP for Windows **x64** or **x86**, Linux **x64**, Steam Deck **x64**, or macOS **Intel / Apple
+Silicon** from [GitHub Releases](https://github.com/Cacodemontube/DoomSNESRecomp/releases/tag/v1.1)
+and extract the whole archive. On Windows,
 start **DoomSNESRecomp.exe**; on Linux or macOS, run `./DoomSNESRecomp` from a
 terminal in the extracted folder. Select your own verified
 **Doom (USA).sfc** ROM in the launcher. Keep `assets/` and `mods/` beside the
@@ -38,7 +37,7 @@ suite on each platform and stages runtime files with `scripts/stage_runtime.py`.
 Generated build input is supplied through a temporary private draft-release asset
 and removed before publication; no ROM is uploaded.
 
-### Building v1.0 from source
+### Building V1.1 from source
 
 From a fresh Git clone, run these commands once before configuring CMake to include the launcher, runtime and networking changes.
 
@@ -56,7 +55,45 @@ assets, mods and licenses; ROMs, generated source and local settings are exclude
 The existing `scripts/package_release.sh` separately produces source setup packs.
 
 
+## Launcher audio and multiplayer
+
+Under **Settings → Audio**, adjust **Launcher music** and **Launcher sounds**
+independently from 0 to 100%. Drag left or right, click a dial, or use the
+mouse wheel in 5% steps. Right-click a dial to restore 100%. The checkboxes
+mute each channel without changing its saved level. **Game volume** controls
+gameplay audio separately.
+
+Sign in with Discord from **Player Name** or **Online Netplay**. You can do
+this immediately after opening the launcher, without opening LAN first.
+Close the game window to return to your multiplayer lobby and chat. If the
+room is still connected, both players can start another match there.
+Choose **Leave Lobby** to disconnect.
+
+### XBAND pickup rules
+
+Both players need V1.1. In a LAN or online lobby, the host can tick either
+or both options under **Match Rules** for deathmatch or co-op. The guest sees
+the changes automatically. Both options start off.
+
+- **Items respawn (30s)** returns each collected item to its original spot
+  after 30 seconds of gameplay. Partial invisibility and invulnerability stay
+  gone. Walking past ammo you can't carry leaves it available.
+- **Weapons stay** lets each player take each weapon on the map once per
+  life. Another copy of the same gun is a separate pickup. After a frag or
+  self-inflicted death, the respawning player can collect those weapons again.
+
+With both options enabled, weapons stay in place and the timer applies to
+other eligible pickups. With only item respawn enabled, weapons also return
+after 30 seconds. Set your defaults in **XBAND** setup for hosted rooms,
+two-window play and offline matches with a bot.
+
 ## Display enhancements
+
+**Fit Gameplay to Window** is a separate, optional mod. It enlarges the
+play area and status bar together, keeping the original pixel proportions.
+Small borders can remain when the picture and window have different shapes.
+The title, story and intermission screens keep their usual size. Each player
+can choose this setting independently in XBAND.
 
 Open **Mods → Doom Display Enhancements** in the launcher. These display features
 are disabled by default and can be enabled independently:

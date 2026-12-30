@@ -378,6 +378,7 @@ int DoomXbandLaunchTwo(const char *rom,int wait_in_lobby,char *error,size_t capa
 }
 static bool returning_to_launcher;
 int DoomXbandReturningToLauncher(void) {return returning_to_launcher;}
+void DoomXbandMarkLobbyReturn(void) {returning_to_launcher=true;}
 int DoomXbandLocalConfigure(int *argc,char **argv) {
     bool pair=false;const char *rom=nullptr,*profile=nullptr;
     for(int i=1;i<*argc;i++) {

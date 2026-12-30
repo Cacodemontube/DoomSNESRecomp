@@ -60,6 +60,37 @@ static bool DoomXbandRoomChoice(const char *label,float width,bool editable,
     return changed;
 }
 
+// The same controls set defaults in setup and live rules in the lobby.
+// Guests always see the agreed values, even if their own defaults differ.
+static bool DoomXbandPickupControls(unsigned &rules,bool editable) {
+    const char* respawn="Items respawn (30s)";
+    const char* stay="Weapons stay";
+    const float gap=px(22);
+    const float needed=ImGui::CalcTextSize(respawn).x+ImGui::CalcTextSize(stay).x+gap+
+                       2*(ImGui::GetFrameHeight()+ImGui::GetStyle().ItemInnerSpacing.x);
+    const bool row=ImGui::GetContentRegionAvail().x>=needed;
+    bool items=(rules&DOOM_XBAND_RESPAWN_ITEMS)!=0;
+    bool weapons=(rules&DOOM_XBAND_WEAPONS_STAY)!=0;
+    if(!editable) {
+        ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha,0.82f);
+        ImGui::BeginDisabled();
+    }
+    bool changed=DoomUi::Checkbox(respawn,&items);
+    if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled|ImGuiHoveredFlags_DelayNormal))
+        ImGui::SetTooltip("Items return after 30 seconds of play.\nPartial invisibility and invulnerability never respawn.");
+    if(row)ImGui::SameLine(0,gap);
+    changed|=DoomUi::Checkbox(stay,&weapons);
+    if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled|ImGuiHoveredFlags_DelayNormal))
+        ImGui::SetTooltip("Weapons stay on the map for both players.\nEach player can take each weapon once per life.\nThis overrides the respawn timer for weapons.");
+    if(!editable) {
+        ImGui::EndDisabled();
+        ImGui::PopStyleVar();
+        return false;
+    }
+    if(changed)rules=(items?DOOM_XBAND_RESPAWN_ITEMS:0)|(weapons?DOOM_XBAND_WEAPONS_STAY:0);
+    return changed;
+}
+
 static char xband_local_note[256];
 static bool xband_rotations_checked;
 
@@ -196,6 +227,8 @@ static void DoomXbandRoomPanel(LauncherModel *m,const LauncherTheme &th,
                                              xband_finishes,IM_ARRAYSIZE(xband_finishes));
                 next.frag_limit=xband_limits[finish];
             }
+            next.pickup_rules=rule->pickup_rules;
+            changed|=DoomXbandPickupControls(next.pickup_rules,editable);
             if(changed && editable) {
                 if(!DoomXbandSelectRoomMode(m,next)) {
                     std::snprintf(m->netplay_status,sizeof(m->netplay_status),

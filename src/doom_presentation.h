@@ -15,5 +15,6 @@ int DoomPresentationKeepDebt(void);
 int DoomPresentationMapPointer(double x,double y,int window_w,int window_h,
                               double *native_x,double *native_y);
 int DoomPresentationWindowWidth(int width);
+SnesDisplayViewport DoomPresentationFrameRegion(int width, int height);
 void DoomPresentationViewport(int width, int height, int drawable_w, int drawable_h,
                              SnesDisplayViewport *viewport);

@@ -423,7 +423,7 @@ int main(int argc,char **argv) {
         int foot=DoomResolutionClipY(-32,depth,scale,0,144*scale,look);
         for(unsigned y=0;y<144*scale;y++)scaled_depths[y]=INFINITY;
         scene->plane_scale=0;
-        DoomResolutionPlane(scene,rom,0,false,0,0,128*scale,
+        DoomResolutionPlane(scene,rom,0,false,0,0,0,128*scale,
             0,144*scale,scale,(uint8_t*)scaled,1024*4,palette,visible,scaled_depths);
         uint32_t expected_plane[576];double expected_depth[576];
         for(unsigned y=0;y<144*scale;y++) {
@@ -431,7 +431,7 @@ int main(int argc,char **argv) {
             expected_depth[y]=scaled_depths[y];
         }
         DoomResolutionPreparePlanes(scene,scale);
-        DoomResolutionPlane(scene,rom,0,false,0,0,128*scale,
+        DoomResolutionPlane(scene,rom,0,false,0,0,0,128*scale,
             0,144*scale,scale,(uint8_t*)scaled,1024*4,palette,visible,scaled_depths);
         for(unsigned y=0;y<144*scale;y++) {
             CHECK(expected_plane[y]==scaled[(y+23*scale)*1024+128*scale]);

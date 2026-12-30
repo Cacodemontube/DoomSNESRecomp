@@ -1,6 +1,7 @@
 #include "doom_xband_engine.h"
 #include "doom_xband_controls.h"
 #include "doom_xband_level.h"
+#include "doom_xband_settings.h"
 #include "doom_xband_sight.h"
 #include "doom_xband_bus.h"
 #include "doom_xband_simulation.h"
@@ -307,7 +308,7 @@ static void NativeBotRouteTests(SuperFx *fx,const char *path) {
         unsigned sector=core->ram[other.object+22];CHECK(sector<205);
         if(!visited[sector]){visited[sector]=1;sectors++;}
         DoomXbandCommand inputs[2]={{0}};
-        CHECK(DoomXbandNativeBotThink(&bot,core,state,&level,1,&inputs[1]));
+        CHECK(DoomXbandNativeBotThink(&bot,core,state,&level,DoomXbandSimulationPickups(sim),1,&inputs[1]));
         if(inputs[1].native.joy&0x8000) {
             CHECK(inputs[1].native.mouse_y==2880);running++;
         }
@@ -518,6 +519,208 @@ static void CooperativeCombatTests(SuperFx *fx,const char *path) {
         free(wire);DoomXbandSimulationDestroy(restored);DoomXbandSimulationDestroy(sim);
     }
 }
+/* Walk through Hangar's real fixed shotgun. Only its type is changed for
+ * other cases. All awards, rejections, unlinking and sounds run in the GSU. */
+enum { TestPickup=0x6966 };
+static void PickupSlotTests(SuperFx *fx) {
+    superfx_reset(fx);memset(fx->ram,0,65536);
+    DoomXbandPickups items={0};
+    unsigned a=TestPickup,b=TestPickup+8,head=0x308c;
+    Put(fx->ram,0x9a,1);
+    /* Two copies of the same weapon have distinct claims. */
+    Put(fx->ram,a+4,0x0f90);Put(fx->ram,b+4,0x0f90);
+    CHECK(DoomXbandPickupTaken(fx,&items,DOOM_XBAND_PICKUP_MASK,a,0,head));
+    CHECK(!DoomXbandPickupClaimed(&items,b,0) && !DoomXbandPickupClaimed(&items,a,1));
+    CHECK(DoomXbandPickupTaken(fx,&items,DOOM_XBAND_PICKUP_MASK,b,0,head));
+    CHECK(DoomXbandPickupTaken(fx,&items,DOOM_XBAND_PICKUP_MASK,a,1,head));
+    CHECK(DoomXbandPickupsAdvance(fx,&items,1800));
+    CHECK(DoomXbandPickupClaimed(&items,a,0) && DoomXbandPickupClaimed(&items,b,0));
+    DoomXbandPickupsNewLife(&items,0);
+    CHECK(!DoomXbandPickupClaimed(&items,a,0) && !DoomXbandPickupClaimed(&items,b,0));
+    CHECK(DoomXbandPickupClaimed(&items,a,1));DoomXbandPickupsNewLife(&items,1);
+    /* Adjacent map items may come back together while both former neighbours
+     * are missing. Neither one's stale list links may be reused. */
+    Put(fx->ram,a,b);Put(fx->ram,b+2,a);
+    for(unsigned type=15;type<=48;type++) {
+        fx->ram[a+5]=(uint8_t)type;
+        CHECK(!DoomXbandPickupTaken(fx,&items,DOOM_XBAND_RESPAWN_ITEMS,a,0,head));
+        CHECK(items.slots[DOOM_XBAND_MOVABLE_SLOTS].remaining==((type==43 || type==45)?0:1800));
+        memset(&items,0,sizeof(items));
+    }
+    fx->ram[a+5]=28;fx->ram[b+5]=36;
+    CHECK(!DoomXbandPickupTaken(fx,&items,DOOM_XBAND_PICKUP_MASK,a,0,head));
+    CHECK(!DoomXbandPickupTaken(fx,&items,DOOM_XBAND_PICKUP_MASK,b,1,head));
+    for(unsigned n=0;n<599;n++)CHECK(DoomXbandPickupsAdvance(fx,&items,3));
+    CHECK(DoomXbandPickupsAdvance(fx,&items,2) && !Word(fx->ram,head));
+    CHECK(DoomXbandPickupsAdvance(fx,&items,1) && Word(fx->ram,head)==b);
+    CHECK(!Word(fx->ram,b+2) && Word(fx->ram,b)==a && Word(fx->ram,a+2)==b && !Word(fx->ram,a));
+    CHECK(DoomXbandPickupsAdvance(fx,&items,1800) && Word(fx->ram,head)==b && Word(fx->ram,b)==a);
+    puts("Pickup slots: separate copies, all item types, simultaneous returns and the exact 1800-field boundary passed");
+}
+static int PickupVisible(const SuperFx *f) {
+    unsigned area;CHECK(DoomXbandLevelSector(f,3264,-3936,&area));
+    unsigned p=Word(f->ram,0x308c+area*14),previous=0,count=0,found=0;
+    for(;p;p=Word(f->ram,p)) {
+        CHECK(p>=0x5a8e && p<0x6f06 && count++<280 && Word(f->ram,p+2)==previous);
+        if(p==TestPickup)found++;
+        previous=p;
+    }
+    CHECK(found<=1);return found!=0;
+}
+static void PositionPickupPlayer(DoomXbandSimulation *sim,unsigned actor,int near_item) {
+    SuperFx *f=(SuperFx *)DoomXbandSimulationCore(sim);
+    const DoomXbandEngineState *s=DoomXbandSimulationState(sim);
+    DoomXbandStart start=near_item?(DoomXbandStart){3264,-3872,0}:(DoomXbandStart){1056,-3616,0};
+    CHECK(DoomXbandPlayerApply(f,&s->players[actor]));
+    CHECK(DoomXbandLevelPlacePlayer(f,&start,&s->players[actor]));
+    CHECK(DoomXbandPlayerApply(f,&s->players[0]));
+}
+static void WalkOverPickup(DoomXbandSimulation *sim,unsigned actor) {
+    DoomXbandTickInput cmd[2]={{0}};
+    PositionPickupPlayer(sim,actor,1);
+    for(unsigned n=0;n<16;n++) {
+        cmd[actor]=DoomXbandPadConvert(0x10,&cmd[actor],2);
+        CHECK(DoomXbandSimulationStep(sim,cmd,3));
+    }
+}
+static void CooperativeDropTests(SuperFx *fx,const char *path) {
+    for(unsigned type=6;type<=7;type++) {
+        FILE *file=fopen(path,"rb");CHECK(file && fread(fx->ram,1,65536,file)==65536);fclose(file);superfx_reset(fx);
+        DoomXbandPlayerContext fresh,other,body;DoomXbandLevel level;unsigned removed;
+        CHECK(DoomXbandPlayerCapture(fx,&fresh) && DoomXbandLevelRead(fx,&level));
+        /* Isolate a finished soldier/sergeant death from the rest of the AI.
+         * Use a real linked movable slot at the shotgun, with no active thinker. */
+        CHECK(DoomXbandLevelDeathmatch(fx,&removed) && DoomXbandLevelAddCoopPlayer(fx,&level,&other));
+        DoomXbandStart here={3264,-3936,0};CHECK(DoomXbandLevelAddPlayer(fx,&here,&body));
+        fx->ram[TestPickup+4]&=(uint8_t)~0x10;
+        unsigned p=body.object;
+        fx->ram[p+4]=0xd0;fx->ram[p+5]=(uint8_t)type;Put(fx->ram,p+32,0);
+        DoomXbandEngineState pair;CHECK(DoomXbandEngineInit(&pair,&fresh,&other,0));
+        pair.mode=DOOM_XBAND_COOPERATIVE;pair.pickup_rules=DOOM_XBAND_PICKUP_MASK;
+        DoomXbandSimulation *sim=DoomXbandSimulationCreate(fx,&pair,&fresh);CHECK(sim);
+        WalkOverPickup(sim,0);
+        const DoomXbandPickups *items=DoomXbandSimulationPickups(sim);
+        const DoomXbandPickupSlot *slot=&items->slots[(p-0x5a8e)/38];
+        const SuperFx *core=DoomXbandSimulationCore(sim);
+        const DoomXbandEngineState *state=DoomXbandSimulationState(sim);
+        CHECK(DoomXbandPickupsValid(core,items,pair.pickup_rules));
+        if(type==6) {
+            CHECK(Word(state->players[0].player_weapon,52)>50 && !(core->ram[p+4]&0x10) && slot->remaining);
+            DoomXbandTickInput idle[2]={{0}};
+            unsigned gap=slot->remaining;
+            while(gap>3) {CHECK(DoomXbandSimulationStep(sim,idle,3));gap-=3;}
+            CHECK(!(core->ram[p+4]&0x10) && DoomXbandSimulationStep(sim,idle,gap));
+            CHECK((core->ram[p+4]&0x10) && !slot->remaining);
+        } else {
+            CHECK((state->players[0].hud[9]&4) && (core->ram[p+4]&0x10) && slot->claims==1);
+            PositionPickupPlayer(sim,0,0);
+            WalkOverPickup(sim,1);
+            CHECK((state->players[1].hud[9]&4) && slot->claims==3);
+        }
+        DoomXbandSimulationDestroy(sim);
+    }
+    puts("Co-op drops: a soldier clip returns and the same sergeant shotgun can be taken once per marine");
+}
+static void PickupRulesTests(SuperFx *fx,const char *path) {
+    static const unsigned types[]={28,30,38,40,42,43,44,45,46,47,48,15,16,17,18,19,20};
+    const size_t size=DOOM_XBAND_SIMULATION_WIRE_SIZE;
+    uint8_t *wire=malloc(size);CHECK(wire);
+    for(unsigned rules=0;rules<=DOOM_XBAND_PICKUP_MASK;rules++)for(unsigned i=0;i<sizeof(types)/sizeof(*types);i++) {
+        unsigned type=types[i],weapon=type>=15 && type<=20;
+        if(!weapon && type!=28 && rules!=DOOM_XBAND_RESPAWN_ITEMS)continue;
+        if(weapon && type!=15 && rules!=DOOM_XBAND_PICKUP_MASK)continue;
+        FILE *file=fopen(path,"rb");CHECK(file && fread(fx->ram,1,65536,file)==65536);fclose(file);superfx_reset(fx);
+        DoomXbandPlayerContext fresh,other;DoomXbandLevel level;unsigned removed;
+        CHECK(DoomXbandPlayerCapture(fx,&fresh) && DoomXbandLevelRead(fx,&level) && DoomXbandLevelDeathmatch(fx,&removed));
+        CHECK(DoomXbandLevelAddPlayer(fx,&level.deathmatch[0],&other));
+        DoomXbandEngineState pair;CHECK(DoomXbandEngineInit(&pair,&fresh,&other,0));pair.pickup_rules=rules;
+        CHECK(fx->ram[TestPickup+5]==15 && PickupVisible(fx));
+        fx->ram[TestPickup+5]=(uint8_t)type;
+        if(type==28 && rules==DOOM_XBAND_RESPAWN_ITEMS) {
+            DoomXbandEngineState full=pair;Put(full.players[0].player_weapon,52,200);
+            CHECK(DoomXbandPlayerApply(fx,&full.players[0]));
+            DoomXbandSimulation *probe=DoomXbandSimulationCreate(fx,&full,&fresh);CHECK(probe);
+            WalkOverPickup(probe,0);
+            CHECK(PickupVisible(DoomXbandSimulationCore(probe)) &&
+                  !DoomXbandSimulationPickups(probe)->slots[DOOM_XBAND_MOVABLE_SLOTS].remaining);
+            DoomXbandSimulationDestroy(probe);CHECK(DoomXbandPlayerApply(fx,&pair.players[0]));
+        }
+        DoomXbandSimulation *sim=DoomXbandSimulationCreate(fx,&pair,&fresh);CHECK(sim);
+        WalkOverPickup(sim,0);
+        const SuperFx *core=DoomXbandSimulationCore(sim);
+        const DoomXbandPickupSlot *slot=&DoomXbandSimulationPickups(sim)->slots[DOOM_XBAND_MOVABLE_SLOTS];
+        int stays=weapon && (rules&DOOM_XBAND_WEAPONS_STAY);
+        int timed=!stays && (rules&DOOM_XBAND_RESPAWN_ITEMS) && type!=43 && type!=45;
+        printf("Native pickup type=%u rules=%u y=%d visible=%d timer=%u claims=%u\n",type,rules,(int16_t)Word(core->ram,fresh.object+12),PickupVisible(core),slot->remaining,slot->claims);
+        CHECK(PickupVisible(core)==stays && (slot->remaining!=0)==timed && slot->claims==stays);
+        if(type==28 && timed) {
+            /* Reject impossible timers, a forged sector and a claim on ammo
+             * even with an otherwise well-formed snapshot and fresh CRC. */
+            for(unsigned bad=0;bad<3;bad++) {
+                CHECK(DoomXbandSimulationSave(sim,wire,size));
+                uint8_t *saved=wire+DOOM_XBAND_SIMULATION_PICKUPS+4*DOOM_XBAND_MOVABLE_SLOTS;
+                if(!bad)Put(saved,0,1801);
+                else if(bad==1)saved[2]^=1;
+                else saved[3]=1;
+                uint32_t crc=crc32_compute(wire,DOOM_XBAND_SIMULATION_CRC);
+                for(unsigned n=0;n<4;n++)wire[DOOM_XBAND_SIMULATION_CRC+n]=(uint8_t)(crc>>(n*8));
+                CHECK(!DoomXbandSimulationRestore(fx,wire,size));
+            }
+        }
+        CHECK(DoomXbandSimulationSave(sim,wire,size));
+        DoomXbandSimulation *copy=DoomXbandSimulationRestore(fx,wire,size);CHECK(copy);
+        CHECK(!memcmp(DoomXbandSimulationPickups(copy),DoomXbandSimulationPickups(sim),sizeof(DoomXbandPickups)));
+        DoomXbandSimulationDestroy(sim);sim=copy;
+        core=DoomXbandSimulationCore(sim);slot=&DoomXbandSimulationPickups(sim)->slots[DOOM_XBAND_MOVABLE_SLOTS];
+        DoomXbandTickInput idle[2]={{0}};
+        if(stays) {
+            unsigned bit=4u<<(type-15);
+            const DoomXbandEngineState *state=DoomXbandSimulationState(sim);
+            CHECK((state->players[0].hud[9]&bit) && !(state->players[1].hud[9]&bit));
+            uint8_t ammo[8];memcpy(ammo,state->players[0].player_weapon+52,8);
+            WalkOverPickup(sim,0);
+            CHECK(!memcmp(ammo,state->players[0].player_weapon+52,8) && slot->claims==1);
+            PositionPickupPlayer(sim,0,0);
+            WalkOverPickup(sim,1);
+            CHECK((state->players[1].hud[9]&bit) && slot->claims==3 && PickupVisible(core));
+            if(type==15) {
+                for(unsigned n=0;n<610;n++)CHECK(DoomXbandSimulationStep(sim,idle,3));
+                CHECK(slot->claims==3);
+                DoomXbandNativeBot bot;DoomXbandNativeBotReset(&bot,42);bot.weapon_goal=TestPickup;
+                DoomXbandCommand cmd;
+                CHECK(DoomXbandNativeBotThink(&bot,core,state,&level,DoomXbandSimulationPickups(sim),1,&cmd));
+                CHECK(bot.weapon_goal!=TestPickup);
+                /* A native death and respawn must release that actor only. */
+                SuperFx *f=(SuperFx *)core;
+                Put(f->ram,0,1);Put(f->ram,0x48,0);Damage(f,1000,state->players[1].object);
+                CHECK(DoomXbandSimulationStep(sim,idle,3));
+                CHECK(slot->claims==1 && !(state->players[1].hud[9]&bit));
+                WalkOverPickup(sim,1);
+                CHECK(slot->claims==3 && (state->players[1].hud[9]&bit));
+            }
+        } else {
+            /* Stop outside pickup range, then advance right to the field
+             * boundary. Neither presentation nor saving advances this clock. */
+            unsigned wait=timed?slot->remaining:DOOM_XBAND_PICKUP_FIELDS;
+            while(wait>1) {
+                unsigned step=wait>4?3:wait-1;
+                CHECK(DoomXbandSimulationStep(sim,idle,step));wait-=step;
+            }
+            CHECK(!PickupVisible(core) && slot->remaining==(unsigned)timed);
+            CHECK(DoomXbandSimulationStep(sim,idle,1));
+            CHECK(PickupVisible(core)==timed && !slot->remaining);
+            if(type==28 && timed) {
+                unsigned ammo=Word(DoomXbandSimulationState(sim)->players[0].player_weapon,52);
+                WalkOverPickup(sim,0);
+                CHECK(!PickupVisible(core) && slot->remaining &&
+                      Word(DoomXbandSimulationState(sim)->players[0].player_weapon,52)>ammo);
+            }
+        }
+        DoomXbandSimulationDestroy(sim);
+    }
+    free(wire);
+    puts("Native pickup rules: timed items, exclusions, persistent weapons, separate claims, death and snapshot restoration passed");
+}
 static void BotWeaponPickupTests(SuperFx *fx,const char *path) {
     for(unsigned mode=0;mode<2;mode++)for(unsigned actor=0;actor<2;actor++)for(unsigned kind=0;kind<6;kind++) {
         FILE *file=fopen(path,"rb");CHECK(file && fread(fx->ram,1,65536,file)==65536);fclose(file);superfx_reset(fx);
@@ -554,7 +757,7 @@ static void BotWeaponPickupTests(SuperFx *fx,const char *path) {
             const DoomXbandEngineState *live=DoomXbandSimulationState(sim);
             DoomXbandCommand commands[2]={{0}};
             memcpy(before,core->ram,sizeof(before));
-            CHECK(DoomXbandNativeBotThink(&bot,core,live,&level,actor,&commands[actor]));
+            CHECK(DoomXbandNativeBotThink(&bot,core,live,&level,DoomXbandSimulationPickups(sim),actor,&commands[actor]));
             CHECK(!memcmp(before,core->ram,sizeof(before)));
             CHECK(DoomXbandSimulationCommands(sim,commands,3));
             live=DoomXbandSimulationState(sim);
@@ -581,10 +784,10 @@ static void BotWeaponPickupTests(SuperFx *fx,const char *path) {
         }
         const DoomXbandEngineState *live=DoomXbandSimulationState(sim);
         DoomXbandCommand command;
-        CHECK(DoomXbandNativeBotThink(&bot,DoomXbandSimulationCore(sim),live,&level,actor,&command));
+        CHECK(DoomXbandNativeBotThink(&bot,DoomXbandSimulationCore(sim),live,&level,DoomXbandSimulationPickups(sim),actor,&command));
         CHECK(bot.weapon_goal!=weapon);
         DoomXbandNativeBot other_bot;DoomXbandNativeBotReset(&other_bot,43);
-        CHECK(DoomXbandNativeBotThink(&other_bot,DoomXbandSimulationCore(sim),live,&level,actor^1,&command));
+        CHECK(DoomXbandNativeBotThink(&other_bot,DoomXbandSimulationCore(sim),live,&level,DoomXbandSimulationPickups(sim),actor^1,&command));
         CHECK(other_bot.weapon_goal!=weapon); /* Do not chase stale taken items. */
         DoomXbandSimulationDestroy(sim);
     }
@@ -638,7 +841,7 @@ static void BotSupplyTests(SuperFx *fx,const char *path) {
             DoomXbandNativeBot stalled;DoomXbandNativeBotReset(&stalled,42);
             for(unsigned decision=0;decision<80 && !stalled.abandoned_goals;decision++) {
                 DoomXbandCommand cmd;
-                CHECK(DoomXbandNativeBotThink(&stalled,probe,DoomXbandSimulationState(sim),&level,actor,&cmd));
+                CHECK(DoomXbandNativeBotThink(&stalled,probe,DoomXbandSimulationState(sim),&level,DoomXbandSimulationPickups(sim),actor,&cmd));
                 CHECK(!cmd.native.mouse_y && !cmd.native.mouse_x);
             }
             CHECK(stalled.abandoned_goals && stalled.weapon_skip==0x6966 && stalled.weapon_retry);
@@ -650,7 +853,7 @@ static void BotSupplyTests(SuperFx *fx,const char *path) {
         unsigned offset=types[i]==28 || types[i]==17?52:types[i]==30 || types[i]==15?54:types[i]==32 || types[i]==18?56:58;
         for(unsigned tick=0;tick<240;tick++) {
             DoomXbandCommand command[2]={{0}};
-            CHECK(DoomXbandNativeBotThink(&bot,DoomXbandSimulationCore(sim),DoomXbandSimulationState(sim),&level,actor,&command[actor]));
+            CHECK(DoomXbandNativeBotThink(&bot,DoomXbandSimulationCore(sim),DoomXbandSimulationState(sim),&level,DoomXbandSimulationPickups(sim),actor,&command[actor]));
             CHECK(DoomXbandSimulationCommands(sim,command,3));
             const DoomXbandPlayerContext *p=&DoomXbandSimulationState(sim)->players[actor];
             if(types[i]==36 || types[i]==37 ? Word(DoomXbandSimulationCore(sim)->ram,pair.players[actor].object+32)>25 : types[i]==40 ? Word(p->hud,4)>0 : Word(p->player_weapon,offset)>0){picked=tick+1;break;}
@@ -688,18 +891,18 @@ static void CooperativeBotOcclusionTest(SuperFx *fx,const char *path) {
     uint8_t before[65536];memcpy(before,fx->ram,sizeof(before));
     unsigned acquired=0;
     for(unsigned tick=0;tick<64;tick++) {
-        CHECK(DoomXbandNativeBotThink(&bot,fx,&pair,&level,1,&command));
+        CHECK(DoomXbandNativeBotThink(&bot,fx,&pair,&level,NULL,1,&command));
         CHECK(!memcmp(before,fx->ram,sizeof(before)));
         if(bot.visible){CHECK(bot.enemy_target==target);acquired=tick+1;break;}
     }
     CHECK(acquired);
     for(unsigned tick=0;tick<32;tick++) {
-        CHECK(DoomXbandNativeBotThink(&bot,fx,&pair,&level,1,&command));
+        CHECK(DoomXbandNativeBotThink(&bot,fx,&pair,&level,NULL,1,&command));
         CHECK(bot.visible && bot.enemy_target==target);
         CHECK(!memcmp(before,fx->ram,sizeof(before)));
     }
     memcpy(fx->ram+fresh.object,leader_record,38);
-    CHECK(DoomXbandNativeBotThink(&bot,fx,&pair,&level,1,&command));
+    CHECK(DoomXbandNativeBotThink(&bot,fx,&pair,&level,NULL,1,&command));
     CHECK(!bot.visible && bot.enemy_target!=target && bot.following_ticks);
     printf("Companion crowded-room sight: visible target=%04x acquired_after=%u stable_updates=32, world unchanged\n",target,acquired);
 }
@@ -749,7 +952,7 @@ static void CooperativeBotTests(SuperFx *fx,const char *path) {
             DoomXbandPlayerContext leader;CHECK(DoomXbandPlayerCapture(fx,&leader));
             CHECK(DoomXbandLevelPlacePlayer(fx,&between,&leader));
             DoomXbandNativeBot safety;DoomXbandNativeBotReset(&safety,42);DoomXbandCommand command;
-            CHECK(DoomXbandNativeBotThink(&safety,fx,&pair,&level,1,&command));
+            CHECK(DoomXbandNativeBotThink(&safety,fx,&pair,&level,NULL,1,&command));
             CHECK(safety.visible && safety.enemy_target==enemy && !(command.native.joy&0x4000));
             memcpy(fx->ram,saved,sizeof(saved));pair=original;
         }
@@ -763,7 +966,7 @@ static void CooperativeBotTests(SuperFx *fx,const char *path) {
             const DoomXbandEngineState *live=DoomXbandSimulationState(sim);const SuperFx *core=DoomXbandSimulationCore(sim);
             DoomXbandCommand commands[2]={{0}};
             if(!tick)memcpy(before,core->ram,sizeof(before));
-            CHECK(DoomXbandNativeBotThink(&bot,core,live,&level,1,&commands[1]));
+            CHECK(DoomXbandNativeBotThink(&bot,core,live,&level,DoomXbandSimulationPickups(sim),1,&commands[1]));
             if(!tick)CHECK(!memcmp(before,core->ram,sizeof(before)));
             CHECK(bot.enemy_target!=live->players[0].object);
             if(!scenario)CHECK(!(commands[1].native.joy&0x4000));
@@ -869,7 +1072,7 @@ static void CooperativeSetupTests(SuperFx *fx,const char *path) {
     CHECK(!memcmp(snapshot,again,DOOM_XBAND_SIMULATION_WIRE_SIZE));
     snapshot[272+7]^=4; /* A checksummed seed cannot silently change mode. */
     uint32_t crc=crc32_compute(snapshot+272,236);for(unsigned i=0;i<4;i++)snapshot[508+i]=(uint8_t)(crc>>(8*i));
-    crc=crc32_compute(snapshot,66048);for(unsigned i=0;i<4;i++)snapshot[66048+i]=(uint8_t)(crc>>(8*i));
+    crc=crc32_compute(snapshot,DOOM_XBAND_SIMULATION_CRC);for(unsigned i=0;i<4;i++)snapshot[DOOM_XBAND_SIMULATION_CRC+i]=(uint8_t)(crc>>(8*i));
     CHECK(!DoomXbandSimulationRestore(fx,snapshot,DOOM_XBAND_SIMULATION_WIRE_SIZE));
     DoomXbandSimulationDestroy(restored);free(snapshot);free(again);
     /* Simulate a native key pickup in the currently selected HUD, first
@@ -1208,7 +1411,7 @@ static void PlayerSoundTests(SuperFx *fx,const char *path) {
             Put(wire,512+0x1ec,2);Put(wire,512+0x320,event);Put(wire,512+0x322,0x03ff);
             Put(wire,512+source+8,Word(wire,512+listener+8)+distances[n]);
             Put(wire,512+source+12,Word(wire,512+listener+12));
-            uint32_t crc=crc32_compute(wire,66048);for(unsigned b=0;b<4;b++)wire[66048+b]=(uint8_t)(crc>>(8*b));
+            uint32_t crc=crc32_compute(wire,DOOM_XBAND_SIMULATION_CRC);for(unsigned b=0;b<4;b++)wire[DOOM_XBAND_SIMULATION_CRC+b]=(uint8_t)(crc>>(8*b));
             DoomXbandSimulation *restored=DoomXbandSimulationRestore(fx,wire,DOOM_XBAND_SIMULATION_WIRE_SIZE);CHECK(restored);
             const SuperFx *view=DoomXbandSimulationView(restored,actor^1,1);CHECK(view);
             unsigned distance=distances[n];
@@ -1224,8 +1427,8 @@ static void PlayerSoundTests(SuperFx *fx,const char *path) {
             DoomXbandSimulationDestroy(restored);
         }
         /* Invalid ownership must be rejected even with a repaired checksum. */
-        wire[24]=3;uint32_t crc=crc32_compute(wire,66048);
-        for(unsigned b=0;b<4;b++)wire[66048+b]=(uint8_t)(crc>>(8*b));
+        wire[24]=3;uint32_t crc=crc32_compute(wire,DOOM_XBAND_SIMULATION_CRC);
+        for(unsigned b=0;b<4;b++)wire[DOOM_XBAND_SIMULATION_CRC+b]=(uint8_t)(crc>>(8*b));
         CHECK(!DoomXbandSimulationRestore(fx,wire,DOOM_XBAND_SIMULATION_WIRE_SIZE));
         printf("Native player sounds actor=%u: native pistol provenance, near/medium/far samples, distant mute, own/world sounds preserved, snapshot roundtrip, read-only views\n",actor);
         free(wire);free(after);DoomXbandSimulationDestroy(sim);
@@ -1287,7 +1490,7 @@ static void SimulationTests(SuperFx *fx,const char *path) {
     CHECK(wire && again && DoomXbandSimulationSave(a,wire,DOOM_XBAND_SIMULATION_WIRE_SIZE));
     CHECK(!DoomXbandSimulationSave(a,again,DOOM_XBAND_SIMULATION_WIRE_SIZE-1));
     CHECK(!DoomXbandSimulationRestore(fx,wire,DOOM_XBAND_SIMULATION_WIRE_SIZE-1));
-    const unsigned corrupt[]={0,4,8,12,16,24,32,271,272,511,512,9000,66047,66048};
+    const unsigned corrupt[]={0,4,8,12,16,24,32,271,272,511,512,9000,66047,DOOM_XBAND_SIMULATION_CRC};
     for(unsigned i=0;i<sizeof(corrupt)/sizeof(corrupt[0]);i++) {
         wire[corrupt[i]]^=1;
         CHECK(!DoomXbandSimulationRestore(fx,wire,DOOM_XBAND_SIMULATION_WIRE_SIZE));
@@ -1295,8 +1498,8 @@ static void SimulationTests(SuperFx *fx,const char *path) {
     }
     const unsigned inconsistent[]={5,16,512+0x19a,512+0x5e};
     for(unsigned n=0;n<sizeof(inconsistent)/sizeof(inconsistent[0]);n++) {
-        wire[inconsistent[n]]^=1;uint32_t crc=crc32_compute(wire,66048);
-        for(unsigned i=0;i<4;i++)wire[66048+i]=(uint8_t)(crc>>(8*i));
+        wire[inconsistent[n]]^=1;uint32_t crc=crc32_compute(wire,DOOM_XBAND_SIMULATION_CRC);
+        for(unsigned i=0;i<4;i++)wire[DOOM_XBAND_SIMULATION_CRC+i]=(uint8_t)(crc>>(8*i));
         CHECK(!DoomXbandSimulationRestore(fx,wire,DOOM_XBAND_SIMULATION_WIRE_SIZE));
         CHECK(DoomXbandSimulationSave(a,wire,DOOM_XBAND_SIMULATION_WIRE_SIZE));
     }
@@ -1617,7 +1820,7 @@ static void BotUseAndSpaceTests(SuperFx *fx,const char *path) {
         CHECK(!DoomXbandNavigationUseLine(core,door.x,door.y,0x8000,&line));
         DoomXbandNativeBot bot;DoomXbandNativeBotReset(&bot,42);bot.ticks=11;
         DoomXbandCommand commands[2]={{0}};
-        CHECK(DoomXbandNativeBotThink(&bot,core,DoomXbandSimulationState(sim),&level,1,&commands[1]));
+        CHECK(DoomXbandNativeBotThink(&bot,core,DoomXbandSimulationState(sim),&level,DoomXbandSimulationPickups(sim),1,&commands[1]));
         CHECK(commands[1].native.joy&0x80);
         CHECK(DoomXbandSimulationCommands(sim,commands,3));
         memset(commands,0,sizeof(commands));
@@ -1631,7 +1834,7 @@ static void BotUseAndSpaceTests(SuperFx *fx,const char *path) {
         DoomXbandNativeBotReset(&bot,42);uint8_t before[65536];memcpy(before,fx->ram,sizeof(before));
         unsigned presses=0;
         for(unsigned tick=0;tick<120;tick++) {
-            CHECK(DoomXbandNativeBotThink(&bot,fx,&pair,&level,0,&commands[0]));
+            CHECK(DoomXbandNativeBotThink(&bot,fx,&pair,&level,NULL,0,&commands[0]));
             presses+=!!(commands[0].native.joy&0x80);
         }
         CHECK(!presses && !memcmp(before,fx->ram,sizeof(before)));
@@ -1649,7 +1852,7 @@ static void BotUseAndSpaceTests(SuperFx *fx,const char *path) {
         /* Approach the authored P2 start through actual movement, rather
          * than placing a body beside a wall without collision clearance. */
         if(tick<12)commands[0].native.mouse_y=(uint16_t)-1920;
-        CHECK(DoomXbandNativeBotThink(&bot,DoomXbandSimulationCore(sim),DoomXbandSimulationState(sim),&level,1,&commands[1]));
+        CHECK(DoomXbandNativeBotThink(&bot,DoomXbandSimulationCore(sim),DoomXbandSimulationState(sim),&level,DoomXbandSimulationPickups(sim),1,&commands[1]));
         if(tick>=40 && !commands[1].yaw && !commands[1].native.mouse_x && !commands[1].native.mouse_y && !commands[1].native.joy)quiet++;
         CHECK(DoomXbandSimulationCommands(sim,commands,3));
         const SuperFx *core=DoomXbandSimulationCore(sim);
@@ -1745,8 +1948,8 @@ static void NativeBotDuelTests(DoomXbandSimulation *source) {
         unsigned object=DoomXbandSimulationState(source)->players[actor].object;
         unsigned angle=Word(wire,512+object+20);
         Put(wire,512+object+20,angle+0x8000);
-        uint32_t crc=crc32_compute(wire,66048);
-        for(unsigned i=0;i<4;i++)wire[66048+i]=(uint8_t)(crc>>(8*i));
+        uint32_t crc=crc32_compute(wire,DOOM_XBAND_SIMULATION_CRC);
+        for(unsigned i=0;i<4;i++)wire[DOOM_XBAND_SIMULATION_CRC+i]=(uint8_t)(crc>>(8*i));
         DoomXbandSimulation *sim=DoomXbandSimulationRestore(DoomXbandSimulationCore(source),wire,DOOM_XBAND_SIMULATION_WIRE_SIZE);CHECK(sim);
         DoomXbandNativeBot bot;DoomXbandNativeBotReset(&bot,42);unsigned turned=0,shots=0,damage=0,frags=0,strafed=0;
         for(unsigned n=0;n<400;n++) {
@@ -1754,8 +1957,8 @@ static void NativeBotDuelTests(DoomXbandSimulation *source) {
             DoomXbandLevel level;CHECK(DoomXbandLevelRead(f,&level));
             uint8_t unchanged[65536];memcpy(unchanged,f->ram,65536);
             DoomXbandNativeBot copy=bot;DoomXbandCommand command[2]={{0}},same={0};
-            CHECK(DoomXbandNativeBotThink(&bot,f,s,&level,actor,&command[actor]));
-            CHECK(DoomXbandNativeBotThink(&copy,f,s,&level,actor,&same));
+            CHECK(DoomXbandNativeBotThink(&bot,f,s,&level,DoomXbandSimulationPickups(sim),actor,&command[actor]));
+            CHECK(DoomXbandNativeBotThink(&copy,f,s,&level,DoomXbandSimulationPickups(sim),actor,&same));
             CHECK(!memcmp(&same,&command[actor],sizeof(same)) && !memcmp(&copy,&bot,sizeof(bot)));
             CHECK(!memcmp(unchanged,f->ram,65536) && DoomXbandCommandValid(&command[actor]));
             turned+=command[actor].yaw!=0;shots+=bot.fired;
@@ -1771,17 +1974,17 @@ static void NativeBotDuelTests(DoomXbandSimulation *source) {
         DoomXbandNativeBot victim;DoomXbandNativeBotReset(&victim,17);
         victim.route_valid=1;victim.visited_goals=UINT64_MAX;
         DoomXbandCommand idle[2]={{0}},zero={0};
-        CHECK(DoomXbandNativeBotThink(&victim,DoomXbandSimulationCore(sim),dead,&level,actor^1,&idle[actor^1]));
+        CHECK(DoomXbandNativeBotThink(&victim,DoomXbandSimulationCore(sim),dead,&level,DoomXbandSimulationPickups(sim),actor^1,&idle[actor^1]));
         CHECK(!memcmp(&idle[actor^1],&zero,sizeof(zero)) && !victim.memory && !victim.route_valid && !victim.visited_goals);
         CHECK(DoomXbandSimulationCommands(sim,idle,3));
         dead=DoomXbandSimulationState(sim);
         CHECK(!dead->players[actor^1].player_weapon[2] && !dead->players[actor^1].player_weapon[3]);
-        CHECK(DoomXbandNativeBotThink(&victim,DoomXbandSimulationCore(sim),dead,&level,actor^1,&idle[actor^1]));
+        CHECK(DoomXbandNativeBotThink(&victim,DoomXbandSimulationCore(sim),dead,&level,DoomXbandSimulationPickups(sim),actor^1,&idle[actor^1]));
         CHECK(idle[actor^1].flags==DOOM_XBAND_COMMAND_MODERN);
         unsigned x=Word(DoomXbandSimulationCore(sim)->ram,object+8),y=Word(DoomXbandSimulationCore(sim)->ram,object+12),moved=0;
         for(unsigned n=0;n<100;n++) {
             DoomXbandCommand inputs[2]={{0}};
-            CHECK(DoomXbandNativeBotThink(&bot,DoomXbandSimulationCore(sim),DoomXbandSimulationState(sim),&level,actor,&inputs[actor]));
+            CHECK(DoomXbandNativeBotThink(&bot,DoomXbandSimulationCore(sim),DoomXbandSimulationState(sim),&level,DoomXbandSimulationPickups(sim),actor,&inputs[actor]));
             CHECK(DoomXbandSimulationCommands(sim,inputs,3));
             const uint8_t *ram=DoomXbandSimulationCore(sim)->ram;
             moved|=Word(ram,object+8)!=x || Word(ram,object+12)!=y;
@@ -1809,7 +2012,7 @@ static void NativeBotWeaponTests(DoomXbandSimulation *source) {
         DoomXbandPlayerContext *p=&state.players[actor];p->hud[9]=(uint8_t)cases[i][0];
         for(unsigned ammo=0;ammo<4;ammo++)Put(p->player_weapon,52+ammo*2,cases[i][ammo+1]);
         DoomXbandNativeBot bot;DoomXbandNativeBotReset(&bot,42);DoomXbandCommand command;
-        CHECK(DoomXbandNativeBotThink(&bot,core,&state,&level,actor,&command));
+        CHECK(DoomXbandNativeBotThink(&bot,core,&state,&level,DoomXbandSimulationPickups(source),actor,&command));
         CHECK(command.weapon==cases[i][5]);
         CHECK(!memcmp(before,core->ram,sizeof(before)));
     }
@@ -1833,7 +2036,7 @@ static void NativeBotMeleeTests(DoomXbandSimulation *source) {
             const DoomXbandEngineState *live=DoomXbandSimulationState(sim);const SuperFx *core=DoomXbandSimulationCore(sim);
             CHECK(!Word(live->players[actor].hud,4));
             DoomXbandCommand inputs[2]={{0}};
-            CHECK(DoomXbandNativeBotThink(&bot,core,live,&level,actor,&inputs[actor]) && inputs[actor].weapon==1);
+            CHECK(DoomXbandNativeBotThink(&bot,core,live,&level,DoomXbandSimulationPickups(sim),actor,&inputs[actor]) && inputs[actor].weapon==1);
             fire+=bot.fired;CHECK(DoomXbandSimulationCommands(sim,inputs,3));
             live=DoomXbandSimulationState(sim);core=DoomXbandSimulationCore(sim);
             damage=Word(core->ram,live->players[actor^1].object+32)<100;
@@ -1965,7 +2168,7 @@ int main(int argc,char **argv) {
             core=DoomXbandSimulationCore(sim);const DoomXbandEngineState *state=DoomXbandSimulationState(sim);
             unsigned object=state->players[1].object,other=state->players[0].object,sector=core->ram[object+22];CHECK(sector<205);
             if(!visited[sector]){visited[sector]=1;sectors++;}
-            DoomXbandCommand inputs[2]={{0}};CHECK(DoomXbandNativeBotThink(&bot,core,state,&level,1,&inputs[1]));
+            DoomXbandCommand inputs[2]={{0}};CHECK(DoomXbandNativeBotThink(&bot,core,state,&level,DoomXbandSimulationPickups(sim),1,&inputs[1]));
             visible+=bot.visible;firing+=bot.fired;
             if(tick%16==0)printf("%u,%d,%d,%u,%u,%u,%d,%d,%u,%u,%u,%u,%d,%d\n",tick,
                 (int16_t)Word(core->ram,object+8),(int16_t)Word(core->ram,object+12),sector,bot.goal,bot.route_valid,
@@ -1987,6 +2190,7 @@ int main(int argc,char **argv) {
     /* STOP fixture in a private copy only. Never alter the supplied ROM. */
     rom[0x7800]=0;rom[0x7801]=1;
     SuperFx *fx=superfx_create(rom,0x200000,ram,65536);CHECK(fx && DoomXbandEngineSupported(fx));
+    PickupSlotTests(fx);
     StripTransferTest(fx);
     BusTests(fx);
     DoomXbandEngineState s=Seed(fx);
@@ -2052,6 +2256,8 @@ int main(int argc,char **argv) {
         puts("Native pair tests require an additional captured gameplay SRAM fixture; context tests only.");
         superfx_destroy(fx);free(rom);free(ram);free(baseline);return 0;
     }
+    PickupRulesTests(fx,argv[2]);
+    CooperativeDropTests(fx,argv[2]);
     unsigned second;s=NativeSeed(fx,argv[2],&second);
     for(unsigned actor=0;actor<2;actor++) {
         CHECK(DoomXbandEngineSwitch(fx,&s,actor));

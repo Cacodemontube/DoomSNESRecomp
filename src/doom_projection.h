@@ -6,6 +6,9 @@
 
 /* The original Reality engine scales world X/Y by 128 / (depth * 1.25).
  * Its 216x144 picture has its projection centre at (108,72). */
+#define DOOM_VIEW_X 20
+#define DOOM_VIEW_Y 23 /* PPU line 24 is output row 23. */
+#define DOOM_STATUS_HEIGHT 32
 #define DOOM_VIEW_WIDTH 216u
 #define DOOM_VIEW_HEIGHT 144u
 #define DOOM_FOCAL 102.4

@@ -208,10 +208,23 @@ static bool VerifyAsyncJob(void)
     return equal;
 }
 
+static void PublishAsyncPicture(Camera camera, uint64_t key, unsigned generation,
+                                bool metadata, const char *event)
+{
+    async_renderer.published_camera = camera;
+    async_renderer.published_key = key;
+    async_renderer.published_generation = generation;
+    async_renderer.published_metadata = metadata;
+    async_renderer.have_picture = true;
+    async_renderer.last_progress = 0;
+    TraceAsyncCamera(event, camera, generation);
+}
+
 static bool RenderAsync(Camera camera, double fraction, uint64_t scene_key, bool *available)
 {
     *available = false;
     if (!EnsureAsyncRenderer()) return false;
+    const bool need_scene = NeedsResolutionScene();
     bool published = false;
     if (async_renderer.busy && DoomTryWaitSemaphore(async_renderer.done)) {
         async_renderer.busy = false;
@@ -230,7 +243,7 @@ static bool RenderAsync(Camera camera, double fraction, uint64_t scene_key, bool
         if (async_renderer.job_epoch == async_renderer.epoch &&
             s.generation - async_renderer.generation <= 1 &&
             async_renderer.generation >= async_renderer.published_generation &&
-            (async_renderer.job.inputs.metadata || !NeedsResolutionScene())) {
+            (async_renderer.job.inputs.metadata || !need_scene)) {
             const AsyncPicture *picture = async_renderer.picture;
             memcpy(s.pictures[0], picture->pixels, sizeof(picture->pixels));
             memcpy(s.work_ram, async_renderer.work, async_renderer.ram_size);
@@ -248,15 +261,9 @@ static bool RenderAsync(Camera camera, double fraction, uint64_t scene_key, bool
             s.resolution_scenes[1].count = s.resolution_scenes[2].count = 0;
             s.resolution_scenes[1].sprite_count = s.resolution_scenes[2].sprite_count = 0;
             s.resolution_cache_valid = s.geometry_ready = false;
-            async_renderer.published_camera = async_renderer.job.camera;
-            async_renderer.published_key = async_renderer.scene_key;
-            async_renderer.published_generation = async_renderer.generation;
-            async_renderer.published_metadata = async_renderer.job.inputs.metadata;
-            async_renderer.have_picture = true;
+            PublishAsyncPicture(async_renderer.job.camera, async_renderer.scene_key,
+                                async_renderer.generation, async_renderer.job.inputs.metadata, "publish");
             s.stats.async_accepted++;
-            TraceAsyncCamera("publish", async_renderer.published_camera,
-                             async_renderer.published_generation);
-            async_renderer.last_progress = 0;
             published = true;
         } else {
             s.stats.async_stale++;
@@ -286,18 +293,34 @@ static bool RenderAsync(Camera camera, double fraction, uint64_t scene_key, bool
         async_disabled = true;
         return false;
     }
+    /* A raw PPU fallback would briefly unmirror the world or reset pitch.
+     * Seed only the first usable picture, including the first time a level
+     * camera needs geometry for vertical look. The worker keeps its own
+     * buffers. Discard its older request if it was in flight at the handoff. */
+    if ((!async_renderer.have_picture || (need_scene && !async_renderer.published_metadata)) &&
+        (DoomRendererMirrorActive() || need_scene)) {
+        if (async_renderer.busy) async_renderer.epoch++;
+        if (!RenderViews(camera, fraction, false)) {
+            async_renderer.have_picture = false;
+            s.cached = false;
+            return false;
+        }
+        memcpy(s.presented_ram, s.work_ram, s.snapshot.ram_size);
+        PublishAsyncPicture(camera, scene_key, s.generation, need_scene, "seed");
+        published = true;
+    }
     if (async_renderer.have_picture) {
         s.cached = true;
         s.cached_camera = async_renderer.published_camera;
         s.cached_scene_key = async_renderer.published_key;
         s.cached_generation = async_renderer.published_generation;
         s.cached_resolution_scene = async_renderer.published_metadata;
-        *available = async_renderer.published_metadata || !NeedsResolutionScene();
+        *available = async_renderer.published_metadata || !need_scene;
         if (*available && !published) s.stats.async_reused++;
     }
     bool changed = !async_renderer.have_picture || s.generation != async_renderer.published_generation ||
         memcmp(&camera, &async_renderer.published_camera, sizeof(camera)) ||
-        scene_key != async_renderer.published_key || NeedsResolutionScene() != async_renderer.published_metadata;
+        scene_key != async_renderer.published_key || need_scene != async_renderer.published_metadata;
     if (!async_renderer.busy && changed) {
         RenderJob *job = &async_renderer.job;
         memset(job, 0, sizeof(*job));

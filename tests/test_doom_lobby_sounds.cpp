@@ -1,4 +1,5 @@
 #include "doom_launcher_sounds.h"
+#include "doom_launcher_volume.h"
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -7,6 +8,29 @@
 using Sounds=DoomLauncherSounds;
 int main(int argc,char **argv) {
     CHECK(argc==2);
+    DoomLauncherVolume music, effects;
+    CHECK(music.percent()==100 && effects.percent()==100);
+    music.load("25");
+    effects.load("60");
+    music.load("broken");
+    CHECK(music.percent()==25 && effects.percent()==60);
+    music.prime();
+    effects.prime();
+    CHECK(music.advance(music.target())==.25f);
+    CHECK(std::abs(effects.advance(effects.target())-.60f)<.00001f);
+    music.set(-5);
+    effects.load("99999999999999");
+    CHECK(music.percent()==0 && effects.percent()==100);
+    float previous=.25f;
+    for(int frame=0;frame<512;++frame) {
+        float gain=music.advance(music.target());
+        CHECK(gain>=0 && gain<=previous && previous-gain<.0021f);
+        previous=gain;
+    }
+    CHECK(previous==0);
+    effects.set(35);
+    effects.prime();
+
     Sounds sounds;
     std::string dir=argv[1];
     CHECK(sounds.load(Sounds::ChatSend,dir+"/CHATSEND.wav"));
@@ -39,6 +63,7 @@ int main(int argc,char **argv) {
             for(unsigned i=0;i<512;i++) {
                 float expected=frame+i<pcm.size()?pcm[frame+i]*.8f:0;
                 CHECK(std::isfinite(output[i]) && std::abs(output[i]-expected)<.00001f);
+                CHECK(std::abs(output[i]*effects.advance(effects.target())-expected*.35f)<.00001f);
                 peak=std::max(peak,std::abs(output[i]));
             }
             frame+=512;

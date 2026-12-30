@@ -3,9 +3,16 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* The host chooses these independently for either game mode. */
+enum {
+    DOOM_XBAND_RESPAWN_ITEMS = 1,
+    DOOM_XBAND_WEAPONS_STAY = 2,
+    DOOM_XBAND_PICKUP_MASK = DOOM_XBAND_RESPAWN_ITEMS | DOOM_XBAND_WEAPONS_STAY
+};
 typedef struct DoomXbandSettings {
     int sound_effects,animated_marines,offline_vote,cooperative,coop_difficulty,frag_limit;
     int sprite_rotations; /* Private to this player. Independent of single-player Mods. */
+    unsigned pickup_rules;
 } DoomXbandSettings;
 #define DOOM_XBAND_SETTINGS_FILE "xband.ini"
 enum { DOOM_XBAND_SETTINGS_SIZE=512 };
@@ -19,8 +26,12 @@ int DoomXbandSettingsWrite(const char *path,const DoomXbandSettings *settings);
 typedef struct DoomXbandRoomRule {
     int cooperative, frag_limit, coop_difficulty;
     const char *label;
+    unsigned pickup_rules;
 } DoomXbandRoomRule;
-enum { DOOM_XBAND_RULE_COUNT = 9 };
+enum {
+    DOOM_XBAND_MODE_COUNT = 9,
+    DOOM_XBAND_RULE_COUNT = DOOM_XBAND_MODE_COUNT * (DOOM_XBAND_PICKUP_MASK + 1)
+};
 const DoomXbandRoomRule *DoomXbandRuleForVariant(int variant);
 int DoomXbandSettingsVariant(const DoomXbandSettings *settings);
 /* Native frontal PLAYA/B/C/D, E/F firing, G pain and N corpse images.

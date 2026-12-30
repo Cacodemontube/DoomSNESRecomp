@@ -179,6 +179,13 @@ static int XbandEngineNotReady(char *reason,size_t cap) { return XbandNotReady(0
 #endif
 static void InputSuspended(int value) { DoomCheatsSuspended(value);DoomInputSuspended(value); }
 
+static SnesDisplayViewport FrameRegion(int width, int height) {
+#ifdef DOOM_XBAND_EXPERIMENT
+    if (DoomXbandPregameVisible()) return (SnesDisplayViewport){0};
+#endif
+    return DoomPresentationFrameRegion(width, height);
+}
+
 static int DrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                      int width, int height, double alpha) {
 #ifdef DOOM_XBAND_EXPERIMENT
@@ -212,8 +219,6 @@ static const SnesDesktopHostGame kGameHost = {
     .display_name        = "Doom",
 #ifdef DOOM_DIAGNOSTIC_BUILD
     .window_title        = "Doom - diagnostic build",
-#elif defined(DOOM_XBAND_EXPERIMENT)
-    .window_title        = "Doom - XBAND Multiplayer",
 #else
     .window_title        = "Doom",
 #endif
@@ -255,6 +260,7 @@ static const SnesDesktopHostGame kGameHost = {
     .keep_pacing_debt    = DoomPresentationKeepDebt,
     .window_base_width   = DoomPresentationWindowWidth,
     .compute_viewport    = DoomPresentationViewport,
+    .frame_region        = FrameRegion,
     .keyboard_input      = DoomInputKeyboard,
     .auxiliary_input     = DoomInputAuxiliary,
     .input_event         = InputEvent,
@@ -266,7 +272,7 @@ static const SnesDesktopHostGame kGameHost = {
     .startup_script      = DoomXbandPregameStartup,
     /* The compiled renderer consumes the local IWAD. No match rule, asset
      * path or simulation state depends on the player's chosen sprite set. */
-    .lobby_cosmetic_allow = "doom.rotations@1.0.0",
+    .lobby_cosmetic_allow = "doom.rotations@1.0.0;doom.gameplayfit@1.0.0",
 #endif
 };
 

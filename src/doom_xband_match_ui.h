@@ -5,6 +5,8 @@
 extern "C" {
 #endif
 int DoomXbandMatchUiActive(void);
+/* Save the room's UI state only for a seated LAN or online match. */
+int DoomXbandMatchUiPrepareReturn(void);
 int DoomXbandMatchUiEvent(const void *event);
 void DoomXbandMatchUiFrame(void *game_window);
 int DoomXbandMatchUiFocused(void);

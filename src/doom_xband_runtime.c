@@ -103,6 +103,11 @@ static int ArmObjectLoad(void) {
 int DoomXbandRuntimeGameplayActive(void){return r.active!=0;}
 int DoomXbandRuntimeCampaignComplete(void){return r.coop_phase>=6;}
 int DoomXbandRuntimeLinkEnded(void){return r.closed || r.fault || DoomXbandPregameGuestHold();}
+/* A normal peer goodbye can take both players back to their room. Keep
+ * failures and the cooperative ending on screen for the player to read. */
+int DoomXbandRuntimePeerLeft(void){
+    return DoomXbandPregamePeerReturned() || (r.closed && !r.fault && r.coop_phase<4);
+}
 uint32_t DoomXbandRuntimeFilterInput(uint32_t inputs) {
     if(r.coop_phase>=6)return 0;
     if(r.coop_phase==5 && r.coop_ending_fields%120>=60) {
@@ -196,9 +201,10 @@ static void LogState(const char *event,const DoomXbandEngineState *state,const S
     if(!strcmp(event,"native-pair-ready")) {
         fprintf(f,"match-mods mirror=%d unused_faces=%d\n",r.mirror,r.unused_faces);
         fprintf(f,"local-rotations requested=%d active=%d\n",r.options.sprite_rotations,DoomRotationsEnabled());
-        fprintf(f,"match-rules mode=%s difficulty=%u frag_limit=%u local_sfx=%d animated_marines=%d\n",
+        fprintf(f,"match-rules mode=%s difficulty=%u frag_limit=%u local_sfx=%d animated_marines=%d item_respawn=%u weapons_stay=%u\n",
             state->mode==DOOM_XBAND_COOPERATIVE?"coop":"deathmatch",
-            DoomXbandPregameDifficulty(),state->frag_limit,r.options.sound_effects,r.options.animated_marines);
+            DoomXbandPregameDifficulty(),state->frag_limit,r.options.sound_effects,r.options.animated_marines,
+            !!(state->pickup_rules&DOOM_XBAND_RESPAWN_ITEMS),!!(state->pickup_rules&DOOM_XBAND_WEAPONS_STAY));
     }
     fprintf(f,"%s active=%u fault=%u tick=%llu selected=%u p0=%04x p1=%04x health=%u,%u ammo=%u,%u frags=%u,%u view=%u fields=%llu world_crc=%08x\n",
         event,r.active,r.fault,(unsigned long long)state->ticks,state->active,
@@ -333,6 +339,7 @@ static int DeathmatchLoad(SuperFx *fx) {
     while(tried<level.deathmatch_count && !DoomXbandLevelAddPlayer(fx,&level.deathmatch[second],&other)){second=(second+1)%level.deathmatch_count;tried++;}
     if(tried==level.deathmatch_count || !DoomXbandEngineInit(&next,&fresh,&other,0))return 0;
     next.frag_limit=DoomXbandPregameFragLimit();
+    next.pickup_rules=r.state.pickup_rules;
     if(!DoomXbandLevelEnablePlayerDrawing(fx))return 0;
     DoomXbandSimulation *simulation=NULL;
     if(!r.link || !r.dm_view) {
@@ -425,6 +432,7 @@ static int CoopLoad(SuperFx *fx) {
     }
     if(!DoomXbandEngineInit(&next,&fresh,&other,0))return CoopLoadFailed(fx,"init-state");
     next.mode=DOOM_XBAND_COOPERATIVE;
+    next.pickup_rules=r.coop_previous.pickup_rules;
     if(!DoomXbandLevelCarryCoopInventory(fx,&next,&r.coop_previous))return CoopLoadFailed(fx,"carry-inventory");
     if(path && !strcmp(path,"episode2-secret") && r.coop_target==17) {
         /* Explicit developer preparation for the retail yellow-key exit door.
@@ -724,7 +732,8 @@ static void FixedAdvance(void) {
                     free(wire);
                 }
             }
-            if(!DoomXbandNativeBotThink(&r.bot,WorldCore(),state,&r.level,local^1,&commands[local^1])){Fault("native-bot-failed");return;}
+            if(!DoomXbandNativeBotThink(&r.bot,WorldCore(),state,&r.level,
+                    DoomXbandSimulationPickups(r.simulation),local^1,&commands[local^1])){Fault("native-bot-failed");return;}
             r.bot_visible+=r.bot.visible;r.bot_fire+=r.bot.fired;
         }
         if(!DoomXbandSimulationCommands(r.simulation,commands,3)){Fault("fixed-world-failed");return;}
@@ -979,7 +988,10 @@ static void Setup(SuperFx *fx) {
             }
             if(ready)ready=DoomXbandEngineSwitch(fx,&r.state,view);
         }
-        if(ready)r.state.frag_limit=mode==DOOM_XBAND_DEATHMATCH?DoomXbandPregameFragLimit():0;
+        if(ready) {
+            r.state.frag_limit=mode==DOOM_XBAND_DEATHMATCH?DoomXbandPregameFragLimit():0;
+            r.state.pickup_rules=DoomXbandPregamePickupRules();
+        }
         const char *frag_scene=getenv("DOOM_XBAND_TEST_DM_FRAG");
         if(ready && frag_scene && !strcmp(frag_scene,"1")) {
             const char *hidden=getenv("DOOM_XBAND_NO_UI");

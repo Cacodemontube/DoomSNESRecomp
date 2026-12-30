@@ -4,6 +4,28 @@
 extern "C" {
 #endif
 enum { DOOM_XBAND_MAX_STARTS=64 };
+/* Private to one shared level. Native movable slots (including enemy drops)
+ * come first, followed by fixed map objects. Claims are per object and actor. */
+enum {
+    DOOM_XBAND_MOVABLE_SLOTS=100, DOOM_XBAND_FIXED_SLOTS=180,
+    DOOM_XBAND_PICKUP_SLOTS=DOOM_XBAND_MOVABLE_SLOTS+DOOM_XBAND_FIXED_SLOTS,
+    DOOM_XBAND_PICKUP_FIELDS=30*60
+};
+typedef struct DoomXbandPickupSlot {
+    uint16_t remaining;
+    uint8_t sector,claims;
+} DoomXbandPickupSlot;
+typedef struct DoomXbandPickups {
+    DoomXbandPickupSlot slots[DOOM_XBAND_PICKUP_SLOTS];
+} DoomXbandPickups;
+int DoomXbandPickupClaimed(const DoomXbandPickups *,unsigned object,unsigned actor);
+/* Called after native inventory acceptance. A true result keeps the object
+ * available to the other player instead of running the native removal. */
+int DoomXbandPickupTaken(const struct SuperFx *,DoomXbandPickups *,unsigned rules,
+                         unsigned object,unsigned actor,unsigned sector_head);
+void DoomXbandPickupsNewLife(DoomXbandPickups *,unsigned actor);
+int DoomXbandPickupsAdvance(struct SuperFx *,DoomXbandPickups *,unsigned fields);
+int DoomXbandPickupsValid(const struct SuperFx *,const DoomXbandPickups *,unsigned rules);
 typedef struct DoomXbandStart {
     int16_t x,y;
     uint16_t angle;

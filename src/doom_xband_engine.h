@@ -20,6 +20,7 @@ typedef struct DoomXbandEngineState {
     uint64_t ticks;
     unsigned active,local_view,mode;
     unsigned frag_limit; /* 0 (unlimited), 5, 10 or 20; shared round rule. */
+    unsigned pickup_rules; /* Host's item respawn and weapon stay flags. */
     unsigned damage_open,damage_owner;
     unsigned scored_dead; /* Two-bit death latch, matching XBAND's once-per-life score. */
     unsigned tick_open;

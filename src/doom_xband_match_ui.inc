@@ -24,6 +24,36 @@ struct DoomMatchWindow {
 };
 static DoomMatchWindow *match_ui;
 
+// Messages and seats belong to the still-connected lobby backend. Only
+// this small piece of editor state needs to outlive the game's chat window.
+static struct {
+    int mode;
+    uint32_t seen;
+    char draft[sizeof(LauncherModel::netplay_chat_edit)];
+} returning_room;
+
+static void RestoreMatchRoom(LauncherModel *m) {
+    if(!returning_room.mode)return;
+    const auto *np=np_cb(m);
+    m->netplay_mode=returning_room.mode;
+    m->netplay_lan_only=m->netplay_mode==1;
+    np_scope(np,m->netplay_mode);
+    if(np_lobby_seated(m,np)) {
+        m->netplay_local_room=m->netplay_lan_only;
+        m->netplay_chat_seen_seq=returning_room.seen;
+        std::memcpy(m->netplay_chat_edit,returning_room.draft,sizeof(returning_room.draft));
+        m->netplay_lobby_max_slots=2;
+        g_lobby_settings_synced=false;
+        launcher_model_set_view(m,LNG_VIEW_LOBBY);
+    } else {
+        // The server may have closed a room while the game was running.
+        m->netplay_list_fresh=false;
+        launcher_model_set_view(m,LNG_VIEW_NETPLAY);
+        std::snprintf(m->netplay_status,sizeof(m->netplay_status),"The previous lobby is no longer available.");
+    }
+    returning_room={};
+}
+
 void DoomMatchWindow::draw() {
     LauncherPlatform *p=&platform;
     const auto& th=theme;
@@ -162,6 +192,15 @@ static void KeepMatchWindow(LauncherPlatform* p,LauncherModel* m,const LauncherT
 } // namespace
 
 extern "C" int DoomXbandMatchUiActive(void) {return match_ui!=nullptr;}
+extern "C" int DoomXbandMatchUiPrepareReturn(void) {
+    if(!match_ui || (!match_ui->lan && !match_ui->online))return 0;
+    returning_room.mode=match_ui->lan?1:2;
+    returning_room.seen=match_ui->chat.netplay_chat_seen_seq;
+    std::memcpy(returning_room.draft,match_ui->chat.netplay_chat_edit,sizeof(returning_room.draft));
+    DoomXbandPregameNotifyReturn();
+    DoomXbandMarkLobbyReturn();
+    return 1;
+}
 extern "C" int DoomXbandMatchUiFocused(void) {
     return match_ui && SDL_GetKeyboardFocus()==match_ui->platform.window;
 }

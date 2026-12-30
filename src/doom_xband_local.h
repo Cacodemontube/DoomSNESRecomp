@@ -11,6 +11,7 @@ int DoomXbandLaunchTwo(const char *rom,int wait_in_lobby,char *error,size_t capa
 /* Main-thread checks. Child handles stay valid even if the OS reuses a PID. */
 int DoomXbandLocalPairRunning(void);
 int DoomXbandReturningToLauncher(void);
+void DoomXbandMarkLobbyReturn(void);
 int DoomXbandHoldLauncherMusic(int in_session);
 void DoomXbandLocalShutdown(void);
 #ifdef __cplusplus

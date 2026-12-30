@@ -1,3 +1,13 @@
+# V1.1
+
+- Hosts can enable **Items respawn (30s)** and **Weapons stay** independently
+  for both players in XBAND deathmatch and co-op. Both rules are optional.
+- Collected items return after 30 seconds of gameplay, except partial
+  invisibility and invulnerability. With **Weapons stay**, each player can
+  take each gun once per life, even when item respawn is enabled.
+- Both players need the same version to share a match. The new rules are
+  also available in two-window and bot matches.
+
 # v1.0
 
 - Play two-player XBAND deathmatch or co-op over LAN or online, try two
